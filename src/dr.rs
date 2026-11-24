@@ -36,6 +36,8 @@ const KINDS: [&str; 15] = [
 const XT: [(u32, usize, usize); 10] = [(8, 4, 4), (12, 2, 4), (13, 2, 4),
     (14, 2, 4), (16, 8, 4), (17, 8, 8), (18, 8, 4), (20, 2, 4), (22, 8, 8),
     (40, 2, 4)];
+// types whose dense matrices take 3 uses as dots (x_<fmt>_3), not tiles
+const D3: [u32; 2] = [8, 14];
 // target activations, as in model.rs: the normed output and its source
 const TA: [usize; 2] = [3 * N, 15 * N];
 // drafter activations, in floats; block regions hold 8 rows
@@ -118,7 +120,10 @@ impl Dr {
                 let n = format!("x_{}{}", name(t), ["_1", "_2", ""][k - 1]);
                 ((t, k), (m.gpu.pipe(MM, "", &n), r, &*n.leak()))
             })
-        });
+        }).chain(D3.map(|t| {
+            let n = format!("x_{}_3", name(t));
+            ((t, 4), (m.gpu.pipe(MM, "", &n), 4, &*n.leak()))
+        }));
         // a dense matrix: slab 0 used by t rows, as uni would place it
         let t0 = m.gpu.buf(4 * 10 * 136);
         for t in 1..9 {
@@ -229,13 +234,19 @@ impl Dr {
     // a slab kernel of type ty for t uses of slab 0 (t0) or, with ind, for
     // the slabs of uni's class t (1, 2, 3 or more uses)
     fn x(&self, e: &Enc, ty: u32, t: usize, p: &[u32; 6], b: [B; 3], ind: Option<&Buf>) {
-        let (pipe, r, _) = &self.xp[&(ty, t.min(3))];
+        let (pipe, r, _) = self.xk(ty, t, ind.is_none());
         let Some(i) = ind else {
             let b = [b[0], b[1], b[2], (&self.t0, 40 * t.max(3) - 120)];
             return call(e, pipe, p, &b, [p[1] as usize / r, 1, 1], 32);
         };
         let o = 12 * (4 * t + r.trailing_zeros() as usize - 5);
         calli(e, pipe, p, &[b[0], b[1], b[2], (&self.ut, 0)], (i, o), 32)
+    }
+
+    // the kernel of t uses of slab 0 (d) or of uni's class t
+    fn xk(&self, ty: u32, t: usize, d: bool) -> &(Pipe, usize, &'static str) {
+        let k = if d && t == 3 && D3.contains(&ty) { 4 } else { t.min(3) };
+        &self.xp[&(ty, k)]
     }
 
     // rows of y = W x: nt inputs n_in apart, outputs ys apart
@@ -248,7 +259,7 @@ impl Dr {
     fn mo<'a>(&'a self, t: &'static Tensor, w: B<'a>, no: usize, x: usize,
               y: usize, ys: usize, nt: usize) -> Op<'a> {
         let p = [t.dims[0], no, t.row(), t.dims[0], ys, 0].map(|v| v as u32);
-        (self.xp[&(t.ty, nt.min(3))].2, 0, Box::new(move |e: &Enc| {
+        (self.xk(t.ty, nt, true).2, 0, Box::new(move |e: &Enc| {
             self.x(e, t.ty, nt, &p, [w, (&self.b, 4 * x), (&self.b, 4 * y)], None)
         }), None)
     }
@@ -338,7 +349,7 @@ impl Dr {
             let p = [ni, no, w.row(), rs, rs, kx].map(|v| v as u32);
             let b = [m.gpu.w(w), (&m.a, 4 * x), (&m.a, 4 * yy)];
             if mode == "mv" {
-                let n = self.xp[&(w.ty, t.min(3))].2;
+                let n = self.xk(w.ty, t, true).2;
                 fl.push((q.len(), w.len, 0));
                 q.push((n, Box::new(move |e: &Enc| self.x(e, w.ty, t, &p, b, None))));
             }

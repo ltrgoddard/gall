@@ -182,10 +182,11 @@ typedef device const packed_float4 *X4;
     ushort l [[thread_index_in_simdgroup]]
 
 // classes 1 and 2: C uses as dots, R rows per threadgroup, lane l unit l
-// of each group as in mv.metal; a slab costs a dot per use and weight
+// of each group as in mv.metal; a slab costs a dot per use and weight.
+// C 3: a dense matrix, in class 3's place
 #define XI(F, R, C) \
 kernel void x_##F##_##C(ARG) { \
-    device const uint *u = tab + (65*(C - 1) + tg.y)*10; \
+    device const uint *u = tab + (min(65u*(C - 1), 130u) + tg.y)*10; \
     if (!u[1]) return; \
     TGX(TG_##F) \
     uint U = p.n_in/8, gb = p.rb*256/p.n_in, r0 = tg.x*R; \
@@ -291,3 +292,4 @@ kernel void x_##F(ARG) { \
 XS(q8_0, 4) XS(q4_k, 2) XS(q5_k, 2) XS(q6_k, 2) XS(iq2_xxs, 8) XS(iq4_nl, 2)
 XS(nvfp4, 2) XI2(iq2_xs, 8, 1) XI2(iq2_xs, 8, 2) XT(iq2_xs) XI2(iq2_s, 8, 1)
 XI2(iq2_s, 8, 2) XT(iq2_s) XI2(iq3_xxs, 8, 1) XI(iq3_xxs, 4, 2) XT(iq3_xxs)
+XI(q8_0, 4, 3) XI(q6_k, 4, 3)

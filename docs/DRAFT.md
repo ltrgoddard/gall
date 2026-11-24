@@ -159,9 +159,11 @@ classes. Slabs of 3 or more uses, and dense matrices in passes of 3 or
 more rows, go through 8 × 8 `simdgroup_matrix` tiles (`x_<fmt>` in
 `drm.metal`). Slabs of 1 or 2 uses stay dot products (`x_<fmt>_1`,
 `_2`), because a tile costs 8 multiplies per weight whatever its use
-count: two rows on tiles took 97 ms against 75 ms as dots. IQ2_S, IQ2_XS
-and IQ3_XXS dots take two units a lane, as the serial mat-vecs do. The
-drafter’s 8-row and head matrix products use the same kernels.
+count: two rows on tiles took 97 ms against 75 ms as dots. Dense Q8_0
+and Q6_K matrices in passes of 3 rows are also dots (`x_<fmt>_3`).
+IQ2_S, IQ2_XS and IQ3_XXS dots take two units a lane, as the serial
+mat-vecs do. The drafter’s 8-row and head matrix products use the same
+kernels.
 
 Verify decodes weights as the serial mat-vecs do (subnormal halves, signs
 by one multiply, the powers of two in the scales). The IQ2_XXS, IQ2_XS
@@ -218,6 +220,26 @@ it the Q5_K head), NVFP4 (6.9 ms) and Q8_0 (6.3 ms). At 2 rows the gaps
 are 1–4 ms a class. Q8_0 at 2 rows costs 1.15 times one read, not twice.
 Load from other programs on the Mac doubled some of these times in an
 earlier run, so compare only runs taken back to back.
+
+Kernel changes were compared inside one process, with passes that
+alternate between the two kernels (`AB` in a test build), and kept only
+when `--drift 1,2,8` gave the same hashes:
+
+- Q8_0 and the k-quants at 2 rows, 2 weight rows a threadgroup in place
+  of 4: passes of 2 rows 75.4 ms against 75.8 (no change). 8 rows:
+  Q8_0 took 22.5 ms of GPU time against 15.8. Q8_0 with two units a
+  lane, as `XI2`: the same bits, 16.9 ms against 14.5. None was kept.
+- Q8_0 at 3 rows as 3-use dots in place of tiles: 15.6 ms against 17.2,
+  and passes of 3 rows 2.5 ms faster (83.5 against 86.0). Q6_K: 2.5 ms
+  against 3.6. Q5_K was slower as dots (8.7 against 7.9) and Q4_K level,
+  so they stay on tiles. At 4 rows, 4-use dots for Q8_0 took the same
+  time as tiles (17.7 ms) and were not kept.
+
+The 3-row dots keep the hashes of passes of 1, 2 and 8 rows. Passes of 3
+rows now round as dots do for these matrices, so their hash changed. Over
+`ref/short.400` in passes of 3 rows, KL from the reference by 100 tokens
+was 1.0e-3, 7.4e-4, 4.9e-4 and 2.1e-3 (before: 1.0e-3, 7.5e-4, 4.2e-4,
+2.2e-3), and the argmax differed at 2 positions (before: 3).
 
 ## Choosing when to draft
 
