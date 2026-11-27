@@ -96,8 +96,12 @@ These figures describe cache components, not total process memory.
 
 `src/snap.rs` stores token IDs, convolution state, sliding-window rows and
 full-attention rows in `~/.cache/gall/*.snap`. Snapshot tags identify the
-model file and cache layout. The cache retains up to eight snapshots,
-evicting the least recently used files.
+model file and cache layout. The cache keeps two groups of up to eight
+snapshots each: prompt prefixes, and saved conversations. In each group,
+Gall removes the least recently used file first. Thus a project's system
+prompt (tools, instructions and `AGENTS.md`) stays in the cache when there
+are many conversations. When Gall loads the model, it removes snapshots
+with an earlier cache layout and files from an incomplete write.
 
 For a new request, Gall looks for a compatible saved prefix. It can also
 restore a snapshot whose final tokens differ, within the model’s rollback

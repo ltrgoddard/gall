@@ -5,7 +5,8 @@
 // (Model::top), grow (a session's: write() extends it in place), the conv
 // rings, the last ROWS rows of each sliding window ring, the rows of the
 // full-attention slots token by token, the n token ids. the tag is zeros
-// while a write is under way
+// while a write is under way. prefixes and sessions are kept KEEP each, so
+// a project's system prompt outlives its conversations
 use super::*;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
@@ -15,7 +16,7 @@ use std::{fs, ops::Range, time::SystemTime};
 
 const ROWS: usize = 1024 + 12; // the window, and truncate()'s 12 steps
 const MIN: usize = 512; // shortest prefix worth a file
-const KEEP: usize = 8; // files, least recently used goes first
+const KEEP: usize = 8; // files of each kind, least recently used goes first
 
 pub struct Snaps {
     dir: PathBuf,
@@ -71,10 +72,22 @@ impl Snaps {
         let mut s = Snaps { dir, tag, at, ix: vec![] };
         let ls = fs::read_dir(&s.dir).unwrap().flatten().map(|e| e.path());
         let ls = ls.filter(|p| p.extension().is_some_and(|x| x == "snap"));
-        let ix = ls.filter_map(|p| s.head(&p).map(|h| (p, h.2, h.1[2] > 0)));
+        let (ix, dead): (Vec<_>, Vec<_>) = ls.partition(|p| !s.dead(p));
+        dead.iter().for_each(|p| _ = fs::remove_file(p));
+        let h = |p: PathBuf| s.head(&p).map(|h| (p, h.2, h.1[2] > 0));
+        let ix = ix.into_iter().filter_map(h);
         s.ix = ix.collect();
         eprintln!("gall: {} snapshots in {}", s.ix.len(), s.dir.display());
         s
+    }
+
+    // a file of an older layout, or a write cut short: never read again
+    fn dead(&self, p: &PathBuf) -> bool {
+        let mut b = [0; 12];
+        let ok = fs::File::open(p).and_then(|mut f| f.read_exact(&mut b));
+        ok.is_ok() && (b == [0; 12]
+            || b.starts_with(b"gall snap ")
+                && !self.tag.as_bytes().starts_with(&b))
     }
 
     // the head ([n, top, grow]) and tokens of a file, the reader at the
@@ -135,7 +148,13 @@ impl Snaps {
         // drop the least recently used
         let age = |e: &(PathBuf, _, _)| fs::metadata(&e.0)?.modified();
         self.ix.sort_by_key(|e| std::cmp::Reverse(age(e).ok()));
-        for e in self.ix.drain(KEEP.min(self.ix.len())..) {
+        let mut n = [0; 2];
+        let (ix, out): (Vec<_>, Vec<_>) = self.ix.drain(..).partition(|e| {
+            n[e.2 as usize] += 1;
+            n[e.2 as usize] <= KEEP
+        });
+        self.ix = ix;
+        for e in out {
             fs::remove_file(e.0)?;
         }
         Ok(())
