@@ -88,6 +88,20 @@ text is JSON that fits the schema. The server checks `type`, `properties`,
 `anyOf`, and `oneOf`. It does not check other keywords. It also appends a
 system line with the schema to the prompt. GBNF grammars are not supported.
 
+With `top_logprobs` set to n, the answer has `logprobs` with the n likeliest
+first tokens and their log probabilities, as in the OpenAI API. Later tokens
+are not given. The field is in a whole answer, not in a stream.
+
+With a `reasoning_effort` of `none`, the answer starts as text, so the model
+does not think.
+
+The server keeps one checkpoint of the model state: at the end of the system
+messages when it fed them from the start, otherwise at the end of the last
+prompt. A request that differs from the state held after that point goes back
+to the checkpoint and feeds only the rest. Requests that share a system
+message and differ after it, such as questions about a set of images, feed
+only their own part.
+
 With the drafter loaded, the server verifies proposed tokens in batches,
 which round differently from one token at a time. A temperature 0 answer
 is then a greedy decode as close to the llama.cpp reference as serial

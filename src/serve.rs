@@ -66,6 +66,8 @@ pub trait Lm {
     fn copy(&mut self, _d: Vec<(u32, f32)>) {}
     // the caller feeds the first maximum of step()'s logits
     fn greedy(&mut self, _on: bool) {}
+    // keep the checkpoint through the feeds that follow
+    fn pin(&mut self, _on: bool) {}
 }
 
 // an Lm that load() makes again on first use after park()
@@ -126,6 +128,9 @@ impl Lm for Lazy {
     }
     fn greedy(&mut self, on: bool) {
         self.get().greedy(on)
+    }
+    fn pin(&mut self, on: bool) {
+        self.get().pin(on)
     }
 }
 
@@ -1017,6 +1022,11 @@ impl Srv {
                 JSON value and nothing else. It must fit this JSON schema: \
                 {s}{END}");
         }
+        // effort none: the answer opens as text, so there is no thinking
+        let quiet = o.contains("Thinking effort level: 0<|");
+        if quiet {
+            o += "<|message_model|><|content_text|>";
+        }
         // the rows of each image, as token ids, go in at its place. a full
         // image store empties itself; the next try starts again, and then
         // the oldest images are left out (an empty part) until the rest fit
@@ -1106,19 +1116,47 @@ impl Srv {
         let mut k = same.min(p.len() - 1);
         if k < self.fed.len() && !self.lm.truncate(k) {
             self.lm.reset();
-            k = 0;
         }
+        k = k.min(self.lm.len()); // truncate can go back further
         let (at, snap) = self.lm.prime(&p, k, sys);
         let k = k.max(snap); // not fed for this request
         self.fed.clear();
         self.fed.extend(&p);
         self.lm.draft();
         self.lm.greedy(js.is_none() && sp.temp <= 0.0);
-        let mut lg = self.lm.feed(&p[at..]);
+        // a system region fed from its start keeps the checkpoint at its
+        // end, so that requests which share it and differ after it, such as
+        // questions about images, go back there and feed only the rest
+        self.lm.pin(false);
+        let lg0 = if at <= sys && sys + 1 < p.len() {
+            self.lm.feed(&p[at..=sys]);
+            self.lm.pin(true);
+            sys + 1
+        } else {
+            at
+        };
+        let mut lg = self.lm.feed(&p[lg0..]);
         let t1 = Instant::now();
+        // top_logprobs: the likeliest first tokens and their log chances
+        let tl = r["top_logprobs"].f().unwrap_or(0.0) as usize;
+        let lp = (tl > 0).then(|| {
+            let m = lg.iter().fold(f32::MIN, |a, &b| a.max(b));
+            let z = m + lg.iter().map(|l| (l - m).exp()).sum::<f32>().ln();
+            let mut ix: Vec<usize> = (0..lg.len()).collect();
+            ix.select_nth_unstable_by(tl, |&a, &b| lg[b].total_cmp(&lg[a]));
+            ix.truncate(tl);
+            ix.sort_by(|&a, &b| lg[b].total_cmp(&lg[a]));
+            let tok = |i: usize| obj!["token" => String::from_utf8_lossy(
+                &self.tok.txt[i]).into_owned(), "logprob" => (lg[i] - z) as f64];
+            let top: Vec<J> = ix.into_iter().map(tok).collect();
+            let J::Obj(mut f) = top[0].clone() else { unreachable!() };
+            f.push(("top_logprobs".into(), top.into()));
+            obj!["content" => vec![J::Obj(f)]]
+        });
 
         let [model, think, text, tool, end] = self.t;
-        let (mut st, mut n, mut sent, mut sq) = (0, 0, [0; 2], J::Null);
+        let (mut st, mut n, mut sent, mut sq) =
+            (if quiet { text } else { 0 }, 0, [0; 2], J::Null);
         let mut b = [vec![], vec![], vec![], vec![]]; // thinking, text, name, tool
         let mut calls = vec![];
         let mut cp = Cp(HashMap::new());
@@ -1311,7 +1349,10 @@ impl Srv {
         if !calls.is_empty() {
             m.push(("tool_calls".into(), calls.into()));
         }
-        let c = obj!["index" => 0, "message" => J::Obj(m), "finish_reason" => fin];
+        let mut c = vec![("index".into(), 0.into()), ("message".into(), J::Obj(m)),
+            ("finish_reason".into(), fin.into())];
+        c.extend(lp.map(|l| ("logprobs".into(), l)));
+        let c = J::Obj(c);
         reply(w, 200, &obj!["id" => id.as_str(), "object" => "chat.completion",
             "created" => now.as_secs() as usize, "model" => name.as_str(),
             "choices" => vec![c], "usage" => usage, "timings" => timings])
@@ -1411,9 +1452,11 @@ impl Lm for Ink {
     fn len(&self) -> usize {
         self.0.pos
     }
+    // to n, or else back to the checkpoint (the end of the last prompt)
     fn truncate(&mut self, n: usize) -> bool {
         self.draft();
-        self.0.truncate(n)
+        let c = self.0.ck().filter(|&c| c <= n);
+        self.0.truncate(n) || c.is_some_and(|c| self.0.truncate(c))
     }
     // the checkpoint is before the last token: the same prompt again
     // (regenerate) goes back to it
@@ -1451,6 +1494,9 @@ impl Lm for Ink {
     // other use of the gpu waits for it (Model::idle)
     fn greedy(&mut self, on: bool) {
         self.0.greedy = on && self.5.is_none();
+    }
+    fn pin(&mut self, on: bool) {
+        self.0.pin = on;
     }
     fn image(&mut self, url: &str) -> Result<Range<u32>, String> {
         let v = self.3.as_ref().ok_or("no mmproj file beside the model")?;

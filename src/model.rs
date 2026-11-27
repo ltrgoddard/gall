@@ -139,6 +139,7 @@ pub struct Model {
     taps: bool,     // keep the drafter's features at FT
     pub t: f64, // gpu seconds of the last step
     ck: Option<(usize, Vec<f32>, Vec<u16>)>, // checkpoint: pos, conv, swa
+    pub pin: bool, // save() keeps the checkpoint it has
     pf: Option<pf::Pf>,
     pre: Option<(usize, Cb, bool)>, // the encoded token of a position; run
     // greedy: the caller feeds step()'s result, so the next token is
@@ -324,6 +325,7 @@ impl Model {
             taps: false,
             t: 0.,
             ck: None,
+            pin: false,
             pf: None,
             pre: None,
             greedy: false,
@@ -411,6 +413,9 @@ impl Model {
 
     // checkpoint the state at pos, for truncate()
     pub fn save(&mut self) {
+        if self.pin {
+            return;
+        }
         self.idle();
         let kv = slice::<u16>(&self.kv);
         let mut w = Vec::with_capacity(self.swa(self.pos).count() * 2048);
@@ -420,6 +425,11 @@ impl Model {
 
     // forget all but the first n tokens: a few steps back by the rings,
     // or back to the checkpoint. false: not possible, reset
+    // the position of the checkpoint, if there is one
+    pub fn ck(&self) -> Option<usize> {
+        self.ck.as_ref().map(|c| c.0)
+    }
+
     pub fn truncate(&mut self, n: usize) -> bool {
         // rows of a batched pass that were not kept took ring rows too
         let top = if self.top > self.pos + 8 { self.pos } else { self.top.max(self.pos) };
