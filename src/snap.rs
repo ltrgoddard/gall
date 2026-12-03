@@ -196,7 +196,11 @@ impl Snaps {
     pub fn prime(&mut self, m: &mut Model, p: &[u32], mut k: usize, sys: usize) -> (usize, usize) {
         let c: Vec<_> = self.ix.iter().map(|e| common(&e.1, p)).collect();
         let n = |i: usize| self.ix[i].1.len();
-        let pre = |i: &usize| c[*i] + 12 >= n(*i) && c[*i] < p.len();
+        // a file of a longer context than this one has no room here
+        let nc = m.n_ctx;
+        let pre = |i: &usize| {
+            c[*i] + 12 >= n(*i) && c[*i] < p.len() && n(*i) <= nc
+        };
         let best = (0..c.len()).filter(pre).max_by_key(|&i| c[i]);
         let mut got = 0;
         if let Some(i) = best.filter(|&i| c[i] > k) {
