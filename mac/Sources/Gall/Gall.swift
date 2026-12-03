@@ -388,6 +388,7 @@ func alert(_ s: String) {
         unbot()
         guard tg else { return }
         guard let b = Bridge() else {
+            tg = false
             return alert("Put TELEGRAM_BOT_TOKEN and TELEGRAM_ALLOWED_USERS "
                 + "(your numeric ID) in ~/.config/gall/bridge.")
         }
