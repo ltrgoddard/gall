@@ -80,6 +80,7 @@ func book() {
     guard next < Date(timeIntervalSinceNow: 30) else { return }
     next = Date(timeIntervalSinceNow: 300)
     let f = DateFormatter()
+    f.locale = Locale(identifier: "en_US_POSIX") // pmset reads no other
     f.dateFormat = "MM/dd/yy HH:mm:ss"
     sh("/usr/bin/sudo", "-n", "/usr/bin/pmset", "schedule", "wake",
        f.string(from: next), "Gall")
