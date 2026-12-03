@@ -157,10 +157,16 @@ func json(_ s: (any StringProtocol)?) -> [String: Any] {
 
     // telegram takes 4096 UTF-16 units a message
     func say(_ chat: String, _ s: String) {
-        let s = Array(s.isEmpty ? "(no output)" : s)
-        for i in stride(from: 0, to: s.count, by: 3500) {
-            put("out", chat + "\n" + String(s[i..<min(i + 3500, s.count)]))
+        var (o, n) = ("", 0)
+        for c in s.isEmpty ? "(no output)" : s {
+            if n + c.utf16.count > 4000 {
+                put("out", chat + "\n" + o)
+                (o, n) = ("", 0)
+            }
+            o.append(c)
+            n += c.utf16.count
         }
+        put("out", chat + "\n" + o)
     }
 
     func poll() async {
