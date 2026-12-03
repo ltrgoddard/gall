@@ -126,7 +126,7 @@ impl Snaps {
         let f = fs::OpenOptions::new().create(true).write(true).open(&p)?;
         let mut w = BufWriter::with_capacity(1 << 20, f);
         w.write_all(&vec![0; self.tag.len()])?;
-        let top = Some(m.top.wrapping_sub(m.pos) as u32).filter(|a| *a <= 8);
+        let top = Some(m.top.wrapping_sub(m.pos) as u32).filter(|a| *a <= 12);
         w.write_all(&le(&[toks.len() as u32, top.unwrap_or(0), grow as u32]))?;
         w.write_all(slice::<u8>(&m.cs))?;
         let (kv, n) = (slice::<u8>(&m.kv), toks.len());
@@ -164,6 +164,7 @@ impl Snaps {
     fn read(&self, m: &mut Model, i: usize) -> Option<()> {
         let (p, toks, _) = &self.ix[i];
         let (mut r, h, _) = self.head(p).filter(|h| h.2 == *toks)?;
+        m.idle(); // a token run ahead writes the conv rings
         m.top = toks.len() + h[1] as usize;
         r.read_exact(slice::<u8>(&m.cs)).ok()?;
         let kv = slice::<u8>(&m.kv);

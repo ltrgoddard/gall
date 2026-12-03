@@ -375,8 +375,7 @@ impl Dr {
     pub fn commit(&self, m: &mut Model, t: usize, k: usize) {
         let pos = m.pos;
         m.pos += t;
-        assert!(m.truncate(pos + k + 1));
-        m.top = pos + t;
+        assert!(m.truncate(pos + k + 1)); // top: the rings as far as pos + t
         let ops: Vec<Op> = (1..=k).flat_map(|r| self.inject(pos + r, r)).collect();
         if k > 0 {
             m.gpu.run(|e| ops.iter().for_each(|o| o.2(e)));
@@ -464,7 +463,7 @@ impl Dr {
         } else {
             let toks: Vec<u32> = [tok].into_iter().chain(d[..j].iter().map(|x| x.0)).collect();
             self.pass(m, &toks);
-            (m.pos, m.top) = (m.pos + 1, m.pos + 1 + j);
+            (m.pos, m.top) = (m.pos + 1, m.top.max(m.pos + 1 + j));
         }
         (st.d, st.j, st.r, st.pos) = (d, j, 1, m.pos);
         (st.n, st.rows[0]) = (st.n + 1, st.rows[0] + j);

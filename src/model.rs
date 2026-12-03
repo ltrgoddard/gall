@@ -450,16 +450,17 @@ impl Model {
     }
 
     pub fn reset(&mut self) {
-        (self.pos, self.ck) = (0, None);
+        (self.pos, self.ck, self.top) = (0, None, 0);
         self.stale(0);
         slice::<f32>(&self.cs).fill(0.);
     }
 
-    // the sliding window cache rows of the n positions before pos
+    // the sliding window cache rows of the positions before pos: the
+    // window, and truncate()'s 12 steps back from there
     fn swa(&self, pos: usize) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
         let v = visits().into_iter().filter(|v| v.0 % 6 != 5);
         v.flat_map(move |(_, slot, _)| {
-            (pos.saturating_sub(1024)..pos).map(move |p| {
+            (pos.saturating_sub(1024 + 12)..pos).map(move |p| {
                 let o = self.kvo[slot] + p % SW * 2048;
                 o..o + 2048
             })
@@ -486,16 +487,23 @@ impl Model {
     }
 
     pub fn truncate(&mut self, n: usize) -> bool {
-        // rows of a batched pass that were not kept took ring rows too
-        let top = if self.top > self.pos + 8 { self.pos } else { self.top.max(self.pos) };
+        // a token run ahead writes the conv rings until it is let through
+        self.idle();
+        // the conv rings were written up to top, which stays so through
+        // steps back: rows of a batched pass that were not kept, and
+        // tokens since forgotten. a ring of 16 holds the 3 before n while
+        // top is no more than 13 past it (12: one more may run ahead)
+        let top = self.top.max(self.pos);
         if n <= self.pos && top - n <= 12 {
             self.ck.take_if(|c| c.0 > n);
+            self.top = top;
         } else if let Some((_, cs, w)) = self.ck.as_ref().filter(|c| c.0 == n) {
             slice::<f32>(&self.cs).copy_from_slice(cs);
             let kv = slice::<u16>(&self.kv);
             for (r, w) in self.swa(n).zip(w.chunks(2048)) {
                 kv[r].copy_from_slice(w);
             }
+            self.top = n;
         } else {
             return false;
         }
