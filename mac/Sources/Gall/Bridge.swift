@@ -62,7 +62,7 @@ func json(_ s: (any StringProtocol)?) -> [String: Any] {
         for l in String(decoding: d, as: UTF8.self).split(separator: "\0") {
             let p = l.split(separator: "=", maxSplits: 1,
                             omittingEmptySubsequences: false)
-            c[String(p[0])] = String(p[1])
+            if p.count == 2 { c[String(p[0])] = String(p[1]) }
         }
         if c["TELEGRAM_BOT_TOKEN"] == nil { return nil }
     }
