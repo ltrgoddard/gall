@@ -314,7 +314,10 @@ func json(_ s: (any StringProtocol)?) -> [String: Any] {
                             encoding: .utf8)
         }
         pid = 0
-        say(chat, why ?? (s == 0 ? text(at("ans")) : text(at("ans"))
+        // no answer and no failure: the agent's errors say why (the
+        // default AGENT ends in jq, whose status hides a hax that is not there)
+        say(chat, why ?? (s == 0 && !text(at("ans")).isEmpty
+            ? text(at("ans")) : text(at("ans"))
             + text(at("err")).split(separator: "\n")
             .filter { !$0.hasPrefix("resume with") }.suffix(4)
             .joined(separator: "\n"))
