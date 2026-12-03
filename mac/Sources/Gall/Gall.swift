@@ -351,6 +351,8 @@ func alert(_ s: String) {
         phase = s == 0 ? "" : "Failed to start"
         if s != 0 { alert(o) }
         await poll()
+        // up leaves alone whatever answers on the port
+        if s == 0, h == nil { phase = "Port 9940 is in use" }
     }
 
     // down parks the conversation; wait for the port to close, then up
