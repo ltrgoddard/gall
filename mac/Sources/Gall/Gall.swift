@@ -169,10 +169,10 @@ func sleep(_ s: Double) async {
 }
 
 // bytes in ~/.cache/gall of the model files, finished or partial
-func got() -> Double {
+func got(_ e: [String] = ["gguf", "part"]) -> Double {
     let f = (try? fm.contentsOfDirectory(at: cache,
         includingPropertiesForKeys: [.fileSizeKey])) ?? []
-    return f.filter { ["gguf", "part"].contains($0.pathExtension) }
+    return f.filter { e.contains($0.pathExtension) }
         .compactMap { try? $0.resourceValues(forKeys: [.fileSizeKey]).fileSize }
         .reduce(0) { $0 + Double($1) }
 }
@@ -203,7 +203,7 @@ func alert(_ s: String) {
     @Published var h: Health?
     @Published var phase = "" // overrides the status while not empty
     @Published var mem: Double?
-    var fetching = false
+    var job: Task<Void, Never>? // the last restart: one at a time
     let d = UserDefaults.standard
 
     var idle: Int { d.object(forKey: "unload") as? Int ?? 1 } // seconds
@@ -251,10 +251,6 @@ func alert(_ s: String) {
             power()
             bridge()
             while true {
-                if fetching {
-                    let p = "Downloading \(min(100, Int(got() / 12.8e7)))%"
-                    if p != phase { phase = p }
-                }
                 if let b = bot {
                     if b.busy { stay = Date(timeIntervalSinceNow: 120) }
                     lid(!(wakes && closed() && stay < Date()))
@@ -317,12 +313,22 @@ func alert(_ s: String) {
                 return alert(why)
             }
         }
-        fetching = true
+        // the progress while a file is partial, each second
+        let t = Task {
+            while !Task.isCancelled {
+                if got(["part"]) > 0 {
+                    phase = "Downloading \(min(99, Int(got() / 12.8e7)))%"
+                }
+                await sleep(1)
+            }
+        }
         let (s, o) = await gall(["model"])
-        fetching = false
+        t.cancel()
         guard s == 0 else {
             phase = "Download failed"
-            return alert(o)
+            // the end of curl's meter: its error and gall's
+            return alert(o.split(whereSeparator: \.isNewline).suffix(2)
+                .joined(separator: "\n"))
         }
         d.set(true, forKey: "installed")
         await up()
