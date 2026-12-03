@@ -112,7 +112,8 @@ The header of `src/main.rs` lists the other commands, including `run`,
 - `src/tok.rs`, `serve.rs`, `snap.rs`, `up.rs`: Tokenizer, chat template,
   server, prefix snapshots, and server lifecycle commands.
 - `src/vis.*`: Image decoding (ImageIO) and the vision encoder.
-- `src/dr*`: The dspark drafter and its batched verification.
+- `src/dr*`: The dspark drafter (mainline llama.cpp layout) and its batched
+  verification.
 - [Engine brief](docs/ENGINE.md) and [drafter notes](docs/DRAFT.md).
 - `mac/`: The menu bar app (Swift) and `mac/build`, which makes
   `target/Gall.app`.

@@ -10,7 +10,7 @@
 
 Measured on the M2 Air with an 805-token prompt, a 100k context limit and
 the drafter enabled. The active budget combines a measured 5.3 GB server
-footprint with up to 12.7 GB of file-backed model weights; it is not a
+footprint with up to 12.8 GB of file-backed model weights; it is not a
 measurement of resident RAM. The menu bar app adds about 25 MB. Longer
 prompts and images change memory use.
 

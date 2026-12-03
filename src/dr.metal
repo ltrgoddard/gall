@@ -25,13 +25,12 @@ kernel void tap(U p [[buffer(0)]], S a [[buffer(1)]], A b [[buffer(2)]],
   b[p[1] + e] = a[p[0] + e] * (p[2] ? rsqrt(simd_sum(q) / N + 1e-6) : 1);
 }
 
-// context of row gp.y: rms(sum_k softmax(fuse[y])[k] f_k) * w_y. grid
-// (72, 4). p: 0 f, 1 out, 2 fuse, 3.. w[4]
+// context of row gp.y: rms(sum_k mix[y][k] f_k) * w_y. grid (72, 4)
+// p: 0 f, 1 out, 2 mix, 3.. w[4]
 kernel void fuse(U p [[buffer(0)]], A b [[buffer(1)]], S s [[buffer(2)]],
                  GP) {
-  S f = b + p[0], u = s + p[2] + gp.y * 4;
-  float4 w = exp(float4(u[0], u[1], u[2], u[3]));
-  w /= w.x + w.y + w.z + w.w;
+  S f = b + p[0];
+  float4 w = P4(s + p[2])[gp.y];
   float q = 0;
   for (uint e = ln; e < N; e += 32) {
     float v = dot(w, float4(f[e], f[N + e], f[2 * N + e], f[3 * N + e]));
@@ -43,15 +42,15 @@ kernel void fuse(U p [[buffer(0)]], A b [[buffer(1)]], S s [[buffer(2)]],
     v * rsqrt(simd_sum(q) / N + 1e-6) * s[p[3 + gp.y] + e];
 }
 
-// row norm, not in place; rows past 0 take s[p[3]..] if set. grid
-// (72, rows). p: 0 src, 1 dst, 2 w, 3 mask
+// row norm, not in place; row y past 0 takes row y - 1 of s[p[3]..] if
+// set. grid (72, rows). p: 0 src, 1 dst, 2 w, 3 mask
 kernel void norm(U p [[buffer(0)]], A b [[buffer(1)]], S s [[buffer(2)]],
                  GP) {
   S x = b + p[0] + gp.y * N;
   float q = 0;
   for (uint e = ln; e < N; e += 32) q += x[e] * x[e];
   uint e = gp.x * 32 + ln;
-  b[p[1] + gp.y * N + e] = p[3] && gp.y ? s[p[3] + e] :
+  b[p[1] + gp.y * N + e] = p[3] && gp.y ? s[p[3] + (gp.y - 1) * N + e] :
     x[e] * rsqrt(simd_sum(q) / N + 1e-6) * s[p[2] + e];
 }
 
@@ -174,27 +173,20 @@ kernel void joint(U p [[buffer(0)]], A b [[buffer(1)]], S s [[buffer(2)]],
   if (!ln) b[p[3] + r] = r < 512 ? o : tanh(o);
 }
 
-// logits = base + wb + P latent for vocab row v, P = output hidden_out
-// as f16; and the state update s = c + sigmoid(j[..256]) (s - c),
-// c = tanh(j[256..512]). grid 6252. p: 0 state, 1 j, 2 base, 3 out, 4 wb
+// logits = base + wb + P latent for shortlist row v, P and wb the rows
+// of markov_w2 and of its bias; and the state update
+// s = c + sigmoid(j[..256]) (s - c), c = tanh(j[256..512]). grid: the
+// shortlist / 32. p: 0 state, 1 j, 2 base, 3 out, 4 wb
 kernel void pl(U p [[buffer(0)]], A b [[buffer(1)]],
-               const device half *pp [[buffer(5)]], GP) {
+               W pp [[buffer(5)]], GP) {
   uint v = gp.x * 32 + ln;
   float o = b[p[2] + v] + b[p[4] + v];
   for (uint k = 0; k < 256; k++)
-    o += float(pp[v * 256 + k]) * b[p[1] + 512 + k];
+    o += bf(pp[v * 256 + k]) * b[p[1] + 512 + k];
   b[p[3] + v] = o;
   if (v >= 256) return;
   float c = tanh(b[p[1] + 256 + v]);
   b[p[0] + v] = c + (b[p[0] + v] - c) / (1 + exp(-b[p[1] + v]));
-}
-
-// columns p[1].. of P from 8 rows of head outputs. grid 6252. p: 0 src
-kernel void pset(U p [[buffer(0)]], A b [[buffer(1)]],
-                 device half *pp [[buffer(5)]], GP) {
-  uint v = gp.x * 32 + ln;
-  for (uint t = 0; t < 8; t++)
-    pp[v * 256 + p[1] + t] = b[p[0] + t * 201024 + v];
 }
 
 // the first argmax k of b[p[0]..+p[1]]: id[p[2]] = sl[k], and its

@@ -6,7 +6,7 @@ tokens/s and the wall time. Requests carry the fields hax sends (no
 temperature or other sampler fields), with max_tokens 512 added.
 
 usage: python3 tools/long.py GALL MODEL [serve flags]"""
-import json, os, shutil, socket, subprocess, sys, tempfile, threading, time
+import json, os, socket, subprocess, sys, tempfile, threading, time
 from http.client import HTTPConnection
 from pathlib import Path
 
@@ -32,10 +32,6 @@ def main(gall, model, *flags):
         s.bind(('127.0.0.1', 0))
         port = s.getsockname()[1]
         s.close()
-        c = Path(home, '.cache/gall')
-        c.mkdir(parents=True)
-        for f in Path.home().glob('.cache/gall/*.dr'):
-            shutil.copy(f, c)
         p = subprocess.Popen([gall, 'serve', model, '--port', str(port),
                               *flags], env=dict(os.environ, HOME=home),
                              stderr=subprocess.PIPE, text=True)

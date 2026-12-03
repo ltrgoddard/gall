@@ -1615,15 +1615,19 @@ pub fn main(a: &[String]) {
             }
         });
         let (p, draft) = (a[0].clone(), !a.iter().any(|x| x == "--no-draft"));
-        let draft = draft && crate::dr::usable(&p);
+        let d = std::path::Path::new(&p).with_file_name(crate::up::DRAFT);
+        let draft = draft && d.exists() && (crate::dr::usable(&d) || {
+            eprintln!("gall: {} is not the mainline drafter; serving without \
+                       drafts (gall up fetches it)", d.display());
+            false
+        });
         Box::new(move || {
             crate::up::lock(true);
             let mut m = crate::model::Model::open(&p, ctx);
             let s = crate::model::snap::Snaps::new(&p, &m);
             let v = std::path::Path::new(&p).with_file_name(crate::up::MMPROJ);
             let v = v.exists().then(|| Vis::open(v.to_str().unwrap()));
-            let d = std::path::Path::new(&p).with_file_name(crate::up::DRAFT);
-            let d = (d.exists() && draft).then(|| {
+            let d = draft.then(|| {
                 (Dr::open(&mut m, d.to_str().unwrap(), ctx), Spec::new(), [0; 3])
             });
             Box::new(Ink(m, vec![], s, v, HashMap::new(), d))

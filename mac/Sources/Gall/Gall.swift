@@ -252,7 +252,7 @@ func alert(_ s: String) {
             bridge()
             while true {
                 if fetching {
-                    let p = "Downloading \(min(100, Int(got() / 12.7e7)))%"
+                    let p = "Downloading \(min(100, Int(got() / 12.8e7)))%"
                     if p != phase { phase = p }
                 }
                 if let b = bot {

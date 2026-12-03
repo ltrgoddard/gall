@@ -59,7 +59,7 @@ A separate 805-token streaming request with 64 generated tokens measured
 32.4 MB before first use, a peak 5.29 GB process footprint during both
 prompt processing and generation, and 50.8 MB after unloading. Sampling
 used `proc_pid_rusage` every 20 ms. The process footprint does not include
-all file-backed model weights; adding the 12.7 GB model files gives the
+all file-backed model weights; adding the 12.8 GB model files gives the
 README’s conservative active budget of about 18 GB. It is not a measured
 resident-memory total. The menu app is excluded from these figures.
 

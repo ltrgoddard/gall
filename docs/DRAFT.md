@@ -3,7 +3,10 @@
 Gall uses Inkling-2-Mini’s dspark drafter to propose tokens, then verifies
 them with the main model. The server enables it when
 `dspark-Inkling-2-Mini-Q8_0.gguf` is beside the model. `gall up` downloads
-that file automatically; `--no-draft` disables it. Drafting also runs
+that file automatically; `--no-draft` disables it. Gall reads the layout
+of mainline llama.cpp, which `unsloth/Inkling-2-Mini-GGUF` has had since
+23 November 2026. `gall up` replaces a file of the layout before it, and
+`gall serve` runs without drafts beside one. Drafting also runs
 under `response_format`: the schema still picks each token from the main
 model’s logits.
 
@@ -17,7 +20,12 @@ at or above the serial rate is not done.
 
 Measured on 23–24 November 2026, on a warm 24 GB M2 MacBook Air, as
 medians of interleaved runs. Server requests used temperature 0 with
-reasoning off; rates are tokens/s.
+reasoning off; rates are tokens/s. These runs used the drafter layout
+before mainline's, which holds the same weights. On 3 December 2026,
+`gall run --draft` over 400 tokens of `ref/short` gave 25.8–26.3 tokens/s
+with that layout and 25.8–26.8 with mainline's (two interleaved runs),
+and teacher-forced acceptance over 381 drafts was 0.68 at the first
+position and 3.43 tokens a pass at block 7 with both.
 
 | Server request | Start of 23 November | 24 November |
 | --- | ---: | ---: |
@@ -78,14 +86,14 @@ passes by row count, at the context lengths of `--at`.
 
 ## Drafter architecture
 
-The 402 MB GGUF file has architecture `dflash` and 54 tensors. It contains
+The 504 MB GGUF file has architecture `dflash` and 58 tensors. It contains
 three transformer layers with hidden size 2304, 24 query heads, 8 KV heads
 and an FFN width of 9216. It drafts a block of eight positions, with
 non-causal attention within the block. Layers 0 and 2 see 1,024 context
 positions; layer 1 sees the full context. Projections use Q8_0.
 
-The drafter borrows the main model’s token embeddings, embedding norm and
-output head. It consumes four target features per committed token:
+The drafter borrows the main model’s token embeddings and output head. It
+consumes four target features per committed token:
 
 | Feature | Source |
 | --- | --- |
@@ -94,13 +102,14 @@ output head. It consumes four target features per committed token:
 | `f2` | Residual entering visit 41, physical layer 17 on pass 2 |
 | `f3` | Normalized output mix (`result_norm`) |
 
-For token position `p`, with `w_r = softmax(dspark_fuse[r])`:
+For token position `p`, with `w_l = blk.l.ctx_mix` and
+`w_3 = markov_ctx_mix` (each sums to 1):
 
 ```text
-c_l    = rms(sum_k w_l[k] f_k) * dflare_norm_l       l = 0, 1, 2
+c_l    = rms(sum_k w_l[k] f_k) * ctx_norm_l          l = 0, 1, 2
 K_l[p] = rope(rms_head(k_ctx_l c_l) * k_ctx_norm_l, p)
 V_l[p] = v_ctx_l c_l
-f_rnn  = rms(sum_k w_3[k] f_k) * dspark_norm
+f_rnn  = rms(sum_k w_3[k] f_k) * markov_ctx_norm
 ```
 
 Its context occupies two rings and one full cache, about 4 KB per token
@@ -108,9 +117,19 @@ in f16 (428 MB at 102,400 tokens). Context injection costs six 4.7 MB
 matrix-vector operations per committed token, measured at about 0.4 ms.
 
 The first draft position contains the anchor token; the remaining seven
-start with mask embeddings. After the transformer layers, a recurrent
-head produces proposed tokens in sequence. The full block is evaluated
-even when only some proposals will be verified.
+start with the rows of `mask_embd`. After the transformer layers, a
+recurrent head produces proposed tokens in sequence. For draft position
+`i`, with state `s` (zero at first), the last token `t`, the block output
+`h_i` and the `f_rnn` of the last committed token:
+
+```text
+j      = joint_proj [s, markov_w1[t], h_i, f_rnn] + bias
+s      = g s + (1 - g) tanh(j[256..512]),  g = sigmoid(j[..256])
+logits = softcap(output h_i + markov_w2 tanh(j[512..]) + markov_w2.bias)
+```
+
+The full block is evaluated even when only some proposals will be
+verified.
 
 The head scores a shortlist of 32,768 tokens, not all 200,058: the 28,672
 with the greatest bias, and a ring of the last 4,096 new tokens fed. A
@@ -119,11 +138,12 @@ at block 7, full head against shortlist: code 5.51 and 5.23 (identifiers
 outside the list), maths 3.71 and 3.70, prose 2.52 and 2.51. A 16k list
 gave 4.51 for code.
 
-The reference implementations are
-`llama/src-mix/src/models/dspark.cpp` (`graph_inkling2` and
-`build_inkling2_head`) and `llama/src-mix/common/speculative.cpp`
-(`common_speculative_impl_draft_dspark`). Gall’s implementation is in
-`src/dr.rs`, `src/dr.metal` and `src/drm.metal`.
+The reference implementations are in mainline llama.cpp (read at
+`8c9895f1b`): `src/models/dflash.cpp` (`build_inject_ctx_mix` and
+`build_layers`), `src/models/dspark.cpp` (`build_dspark_inp_block` and
+`build_dspark_markov_head`) and `common/speculative.cpp`. The reference
+build in `llama/` predates them and reads only the layout before. Gall’s
+implementation is in `src/dr.rs`, `src/dr.metal` and `src/drm.metal`.
 
 ## Verification and sampling
 
@@ -307,13 +327,14 @@ The drafter attends only to context injected in an unbroken run. Restored
 prefixes have no saved drafter context; the drafter starts with the tokens
 processed since restoration. The main model still reuses the saved prefix.
 
-The recurrent head uses a precomputed projection, `P = output * hidden_out`,
-to avoid a full output-head matrix-vector operation for each proposal.
-Computing it on every load originally made reloads take 0.71–0.75 seconds.
-Gall now caches `P` and its bias in a 104 MB file in `~/.cache/gall`, keyed
-by model sizes and the drafter’s modification time. Recorded reloads then
-took 0.07–0.10 seconds. The unloaded server footprint was 229–231 MB,
-compared with 224 MB without the drafter.
+The recurrent head needs no output-head matrix-vector operation for each
+proposal: `markov_w2` is `output * hidden_out`, 256 values a token, and
+the conversion to GGUF computes it. Gall reads it from the mapped file.
+The layout before held `hidden_out` alone, so Gall computed the product
+(0.71–0.75 seconds a load) and kept it in a 104 MB file in
+`~/.cache/gall`; `gall up` now removes that file. On 3 December 2026 the
+drafter opened in 0.34 seconds the first time after the download and in
+0.04 seconds after that, and the server loaded in 0.11–0.17 seconds.
 
 ## Remaining work
 

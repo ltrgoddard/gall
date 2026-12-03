@@ -3,10 +3,9 @@
 generation and after the unload. Loads the real model.
 
 usage: python3 tools/memory.py GALL MODEL"""
-import ctypes, json, os, shutil, socket, struct, subprocess, sys, tempfile
+import ctypes, json, os, socket, struct, subprocess, sys, tempfile
 import threading, time
 from http.client import HTTPConnection
-from pathlib import Path
 
 
 def main(gall, model):
@@ -16,11 +15,6 @@ def main(gall, model):
         s.bind(('127.0.0.1', 0))
         port = s.getsockname()[1]
         s.close()
-        # a fresh snapshot cache, with the drafter table
-        c = Path(home, '.cache/gall')
-        c.mkdir(parents=True)
-        for f in Path.home().glob('.cache/gall/*.dr'):
-            shutil.copy(f, c)
         p = subprocess.Popen([gall, 'serve', model, '--port', str(port),
                               '--idle-unload', '1'],
                              env=dict(os.environ, HOME=home),

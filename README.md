@@ -33,7 +33,7 @@ Tests used only an M2 MacBook Air with macOS 27.2.
 3. The release is not notarized, so macOS blocks the first launch.
    Select **Done**. Then, in **System Settings** > **Privacy & Security**,
    select **Open Anyway**.
-4. Wait for the model download (12.7 GB). The menu bar shows the progress.
+4. Wait for the model download (12.8 GB). The menu bar shows the progress.
 5. Select **Copy endpoint**. Then, paste the endpoint into your client.
 6. Use `inkling-2-mini` as the model name.
 

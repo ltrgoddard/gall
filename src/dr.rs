@@ -1,4 +1,5 @@
-// dspark block drafter on the target's hidden states (DRAFT.md, dr.metal).
+// dspark block drafter on the target's hidden states (DRAFT.md, dr.metal),
+// in the layout of mainline llama.cpp (architecture dflash).
 //   let d = Dr::open(&m, path, n_ctx);
 //   let next = d.step(&mut m, tok);     // target step + context inject
 //   let ds = d.draft(&m, anchor, 7); // (token, probability) after anchor
@@ -28,9 +29,9 @@ const MM: &str = concat!(
     include_str!("mv.metal"),
     include_str!("drm.metal")
 );
-const KINDS: [&str; 15] = [
+const KINDS: [&str; 14] = [
     "tap", "fuse", "norm", "rope", "put", "attn", "silu", "add", "joint", "pl",
-    "pset", "amax", "uni", "dsum", "amrg",
+    "amax", "uni", "dsum", "amrg",
 ];
 // drm.metal x_*: (type, weight rows per threadgroup at 1 and 2 uses)
 const XT: [(u32, usize, usize); 10] = [(8, 4, 4), (12, 2, 4), (13, 2, 4),
@@ -52,14 +53,13 @@ const UU: usize = GG + 8 * 9216;
 const ST: usize = UU + 8 * 9216; // head state
 const JJ: usize = ST + 256;
 const LG: usize = JJ + 768;
-const WB: usize = LG + 201024; // output hidden_out bias
-const BL: usize = WB + 201024; // base logits, 8 rows
+const BL: usize = LG + NV; // base logits, 8 rows
 const NV: usize = 201024;
 const FR: usize = BL + 8 * NV; // 4 target features per verify row
 const CF: usize = FR + 32 * N; // the drafter's probability of each draft
-const SW: usize = CF + 8; // wb of the shortlist
+const SW: usize = CF + 8; // markov_w2's bias of the shortlist
 const PA: usize = SW + SL; // attention partials: 192 queries x chunks x 130
-// the drafter's head scores a shortlist: the SF tokens of greatest wb and
+// the drafter's head scores a shortlist: the SF tokens of greatest bias and
 // a ring of the last SL - SF new tokens fed
 const SL: usize = 32768;
 const SF: usize = 28672;
@@ -73,8 +73,8 @@ pub struct Dr {
     pub b: Buf,
     c: Buf,
     id: Buf,
-    p: Buf, // output hidden_out, 201024 x 256 f16
-    // the shortlist: ids, then rows of output and of p; the slot + 1 of an
+    // the shortlist: ids, then rows of output and of markov_w2 (the head
+    // applied to hidden_out, 256 bf16 a token); the slot + 1 of an
     // id, and the next ring slot
     sl: [Buf; 3],
     sv: std::cell::RefCell<(Vec<u32>, usize)>,
@@ -100,15 +100,20 @@ impl Dr {
         let g: &'static Gguf = G.get_or_init(|| gguf::open(path));
         let mut w = Gpu::new();
         w.map(g);
+        assert!(g.t.contains_key("markov_w2.weight"),
+                "gall: {path} is not the mainline drafter");
         let (mut s, mut o) = (vec![0f32], HashMap::new());
-        let tn = &m.g.t["token_embd_norm.weight"];
-        for (g, t) in g.t.values().map(|t| (g, t)).chain([(m.g, tn)]) {
-            if t.ty == 0 {
-                o.insert(t.name, s.len());
-                s.extend(g.data(t).chunks(4).map(|b| {
-                    f32::from_le_bytes(b.try_into().unwrap())
-                }));
-            }
+        for t in g.t.values().filter(|t| t.ty == 0) {
+            o.insert(t.name, s.len());
+            s.extend(g.data(t).chunks(4).map(|b| {
+                f32::from_le_bytes(b.try_into().unwrap())
+            }));
+        }
+        // the feature mixes of the 3 layers, then of f_rnn: 4 weights each
+        o.insert("mix", s.len());
+        for n in ["blk.0.", "blk.1.", "blk.2.", "markov_"] {
+            let i = o[format!("{n}ctx_mix.weight").as_str()];
+            s.extend_from_within(i..i + 4);
         }
         let sb = m.gpu.buf(4 * s.len());
         slice::<f32>(&sb)[..s.len()].copy_from_slice(&s);
@@ -135,7 +140,6 @@ impl Dr {
             pipes,
             s: sb,
             b: m.gpu.buf(4 * (PA + 192 * 130 * (n_ctx + 8).div_ceil(256))),
-            p: m.gpu.buf(2 * 256 * NV),
             c: m.gpu.buf(2 * 2048 * (2048 + n_ctx)),
             id: m.gpu.buf(4 * 8),
             sl: [4, m.g.t["output.weight"].row(), 512].map(|n| m.gpu.buf(n * SL)),
@@ -147,50 +151,17 @@ impl Dr {
             w,
             o,
         };
-        // P and wb: the head applied to hidden_out's columns and bias. 0.6 s
-        // of head passes, so they are kept in a file by the two models
-        let md = std::fs::metadata(path).unwrap();
-        let at = md.modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap();
-        let f = format!("p-{}-{}-{}.dr", m.g.map.len(), md.len(), at.as_secs());
-        let f = crate::up::cache().join(f);
-        let wb = || &mut slice::<u8>(&d.b)[4 * WB..][..4 * NV];
-        let read = |mut r: std::fs::File| {
-            use std::io::Read;
-            r.read_exact(wb()).and_then(|_| r.read_exact(slice::<u8>(&d.p))).is_ok()
-        };
-        if md.len() > 0 && std::fs::File::open(&f).is_ok_and(read) {
-            return d.short(m);
-        }
-        let (b, out) = (slice::<f32>(&d.b), &m.g.t["output.weight"]);
-        let ho = d.g.data(&d.g.t["dspark_hidden_out.weight"]);
-        let hb = d.o["dspark_hidden_out.bias"];
-        b[X..X + N].copy_from_slice(&slice::<f32>(&d.s)[hb..hb + N]);
-        m.gpu.run(|e| d.mm(out, m.gpu.w(out), X, WB, NV, 1).2(e));
-        for k in (0..256).step_by(8) {
-            for (i, x) in b[HN..HN + 8 * N].iter_mut().enumerate() {
-                let j = 2 * (i % N * 256 + k + i / N);
-                *x = f32::from_bits((ho[j] as u32) << 16 | (ho[j + 1] as u32) << 24);
-            }
-            m.gpu.run(|e| {
-                d.mm(out, m.gpu.w(out), HN, BL, NV, 8).2(e);
-                d.k("pset", [6252, 1, 1], &[BL, k], vec![(&d.p, 0)]).2(e);
-            });
-        }
-        let tmp = f.with_extension("tmp");
-        let put = |mut w: std::fs::File| {
-            use std::io::Write;
-            w.write_all(wb()).and_then(|_| w.write_all(slice::<u8>(&d.p))).is_ok()
-        };
-        if std::fs::File::create(&tmp).is_ok_and(put) {
-            std::fs::rename(tmp, f).ok();
-        }
         d.short(m)
     }
 
-    // the shortlist's first SL tokens: those of greatest wb
+    fn wb(&self) -> &[f32] {
+        let t = &self.g.t["markov_w2.bias"];
+        &slice::<f32>(&self.s)[self.o[t.name]..][..t.dims[0]]
+    }
+
+    // the shortlist's first SL tokens: those of greatest bias
     fn short(self, m: &Model) -> Dr {
-        let nv = m.g.u("inkling2.vocab_size_unpadded");
-        let wb = &slice::<f32>(&self.b)[WB..][..nv];
+        let wb = self.wb();
         let mut o: Vec<u32> = (0..wb.len() as u32).collect();
         o.sort_by(|&a, &b| wb[b as usize].total_cmp(&wb[a as usize]));
         *self.sv.borrow_mut() = (vec![0; wb.len()], 0);
@@ -207,11 +178,12 @@ impl Dr {
             sv[*o as usize] = 0;
         }
         (*o, sv[t as usize]) = (t, k as u32 + 1);
-        let (n, t, p) = (out.row(), t as usize, slice::<u16>(&self.p));
+        let (n, t, w) = (out.row(), t as usize, &self.g.t["markov_w2.weight"]);
         let o = &m.g.data(out)[t * n..][..n];
         slice::<u8>(&self.sl[1])[k * n..][..n].copy_from_slice(o);
-        slice::<u16>(&self.sl[2])[k * 256..][..256].copy_from_slice(&p[t * 256..][..256]);
-        slice::<f32>(&self.b)[SW + k] = slice::<f32>(&self.b)[WB + t];
+        let w = &self.g.data(w)[t * 512..][..512];
+        slice::<u8>(&self.sl[2])[k * 512..][..512].copy_from_slice(w);
+        slice::<f32>(&self.b)[SW + k] = self.wb()[t];
     }
 
     // toks, fed: the new ones take the ring's oldest slots (an image row
@@ -289,9 +261,9 @@ impl Dr {
     fn inject(&self, pos: usize, r: usize) -> Vec<Op<'_>> {
         let (lo, hi) = self.span.get();
         self.span.set((if pos < lo || pos > hi { pos } else { lo }, pos + 1));
-        let nw = [0, 1, 2].map(|l| self.o(l, "dflare_norm"));
-        let p = [FR + 4 * r * N, CX, self.o["dspark_fuse.weight"], nw[0], nw[1], nw[2],
-            self.o["dspark_norm.weight"]];
+        let nw = [0, 1, 2].map(|l| self.o(l, "ctx_norm"));
+        let p = [FR + 4 * r * N, CX, self.o["mix"], nw[0], nw[1], nw[2],
+            self.o["markov_ctx_norm.weight"]];
         let mut v = vec![self.k("fuse", [72, 4, 1], &p, vec![])];
         for l in 0..3 {
             let (kc, r) = (KC + l * 2048, if l == 1 { pos } else { pos % 1024 });
@@ -854,7 +826,11 @@ pub fn main(a: &[String]) {
             for (j, f) in ["l_out-4", "l_out-28", "l_out-46", "result_norm"].iter().enumerate() {
                 let r = crate::f32s(&format!("{d}/s0000/{f}.f32"));
                 let x = &slice::<f32>(&dr.b)[FR + j * N..][..N];
-                println!("feature {j} ({f}): rel {:.2e}", crate::rel(x, &r));
+                // a dump without step directories has none to compare
+                if r.len() == N {
+                    let e = crate::rel(x, &r);
+                    println!("feature {j} ({f}): rel {e:.2e}");
+                }
             }
         }
         if i + 1 < np {
@@ -883,21 +859,13 @@ pub fn main(a: &[String]) {
     }
 }
 
-// whether the drafter beside the model has the dspark layout dr reads. the
-// mainline llama.cpp drafter (architecture dflash, unsloth/Inkling-2-Mini-GGUF
-// since 23 November 2026) does not; its dspark-Inkling-2-Mini-Q8_0_Old.gguf does
-pub fn usable(model: &str) -> bool {
-    let d = std::path::Path::new(model).with_file_name(crate::up::DRAFT);
-    if !d.exists() {
-        return true;
-    }
-    let g = gguf::open(d.to_str().unwrap());
-    let ok = g.t.contains_key("dspark_hidden_out.weight");
+// whether the file is the drafter of mainline llama.cpp, which dr reads
+// (unsloth/Inkling-2-Mini-GGUF since 23 November 2026; markov_w2 is the head
+// applied to hidden_out). the one before it had dspark_hidden_out
+pub fn usable(path: &std::path::Path) -> bool {
+    let g = gguf::open(path.to_str().unwrap());
+    let ok = g.t.contains_key("markov_w2.weight");
     unsafe { libc::munmap(g.map.as_ptr() as *mut _, g.map.len()) };
-    if !ok {
-        eprintln!("gall: {} is not a dspark drafter; serving without \
-                   drafts (delete it and run gall up)", d.display());
-    }
     ok
 }
 

@@ -26,7 +26,7 @@ leaves it alone; stop it before changing its flags.
 
 On first use, Gall downloads three files from
 `unsloth/Inkling-2-Mini-GGUF`: the UD-IQ3_XXS model (11.7 GB),
-`mmproj-F16.gguf` (0.6 GB) and `dspark-Inkling-2-Mini-Q8_0.gguf` (0.4 GB).
+`mmproj-F16.gguf` (0.6 GB) and `dspark-Inkling-2-Mini-Q8_0.gguf` (0.5 GB).
 It looks in the Hugging Face cache first, then `~/.cache/gall`.
 `GALL_MODEL` overrides the model path and skips the download; the vision
 encoder and drafter are read from the same directory. Gall supports this
