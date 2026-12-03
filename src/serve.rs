@@ -1034,16 +1034,17 @@ impl Srv {
         if quiet {
             o += "<|message_model|><|content_text|>";
         }
-        // the rows of each image, as token ids, go in at its place. a full
-        // image store empties itself; the next try starts again, and then
-        // the oldest images are left out (an empty part) until the rest fit
+        // the rows of each image, as token ids, go in at its place. two
+        // images with one key empty the image table; the next try starts
+        // again, and then the oldest are left out (an empty part) until no
+        // two share one
         type R = Result<Vec<Range<u32>>, String>;
         let (t, mut skip, mut again) = (Instant::now(), 0, false);
         let ids = loop {
             let r = urls[skip..].iter().map(|u| self.lm.image(&u.1));
             match r.collect::<R>() {
                 Ok(i) => break (0..skip).map(|_| 0..0).chain(i),
-                Err(e) if e == FULL && skip < urls.len() => {
+                Err(e) if e == TWIN && skip < urls.len() => {
                     skip += again as usize;
                     again = true;
                 }
@@ -1054,7 +1055,7 @@ impl Srv {
             eprintln!("gall: {} images in {:.2} s{}", urls.len(),
                 t.elapsed().as_secs_f64(), match skip {
                     0 => String::new(),
-                    k => format!(", the oldest {k} left out (store full)"),
+                    k => format!(", the oldest {k} left out (two share a key)"),
                 });
         }
         let ids: Vec<Range<u32>> = ids.collect();
@@ -1434,7 +1435,7 @@ impl Lm for Dummy {
     }
 }
 
-const FULL: &str = "the image store is full";
+const TWIN: &str = "two images share a key";
 
 // the engine as an Lm; a checkpoint at each feed (the prompt). the
 // vision encoder, and the row count of each image held, by its url's hash;
@@ -1555,7 +1556,7 @@ impl Lm for Ink {
             (m.ni, self.4) = (0, HashMap::new());
             (m.ib, m.pend) = (HashMap::new(), HashMap::new());
             m.reset();
-            return Err(FULL.into());
+            return Err(TWIN.into());
         }
         // the store needs room only for the images of one pass (Model::stage)
         if !m.image(key as u32, &e) {
