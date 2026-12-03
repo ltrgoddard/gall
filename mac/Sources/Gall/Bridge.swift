@@ -115,7 +115,11 @@ func json(_ s: (any StringProtocol)?) -> [String: Any] {
             }
             d += Data(("--\(b)\r\ncontent-disposition: form-data; name=\"\(k)"
                 + "\"; filename=\"\(f.lastPathComponent)\"\r\n\r\n").utf8)
-            d += try Data(contentsOf: f) + Data("\r\n--\(b)--\r\n".utf8)
+            // a file that is gone is dropped, not tried again for ever
+            guard let x = try? Data(contentsOf: f) else {
+                throw No(wait: nil, why: "cannot read the file")
+            }
+            d += x + Data("\r\n--\(b)--\r\n".utf8)
             r.setValue("multipart/form-data; boundary=\(b)",
                        forHTTPHeaderField: "content-type")
             r.httpBody = d
