@@ -7,6 +7,7 @@ use std::process::{exit, Command, Stdio};
 use std::{env, fs, net::TcpStream, path::PathBuf, thread, time::Duration};
 
 const REPO: &str = "unsloth/Inkling-2-Mini-GGUF";
+const REV: &str = "8078d149286eec7193795413b9e0643da6d11fa1";
 const FILE: &str = "Inkling-2-Mini-UD-IQ3_XXS.gguf";
 pub const MMPROJ: &str = "mmproj-F16.gguf"; // the vision encoder
 pub const DRAFT: &str = "dspark-Inkling-2-Mini-Q8_0.gguf"; // the drafter
@@ -35,7 +36,9 @@ pub fn model() -> String {
         }
         eprintln!("gall: fetching {f} ({gb}GB) to {}", p.display());
         let part = p.with_extension("part");
-        let url = format!("https://huggingface.co/{REPO}/resolve/main/{f}");
+        // upstream's drafter is now one dr cannot read: the one before it
+        let r = f.replace("Q8_0", "Q8_0_Old");
+        let url = format!("https://huggingface.co/{REPO}/resolve/{REV}/{r}");
         let c = Command::new("curl").args(["-fL", "-C", "-", "-o"])
             .arg(&part).arg(url).status();
         if !c.is_ok_and(|s| s.success()) {

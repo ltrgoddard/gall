@@ -895,8 +895,8 @@ pub fn usable(model: &str) -> bool {
     let ok = g.t.contains_key("dspark_hidden_out.weight");
     unsafe { libc::munmap(g.map.as_ptr() as *mut _, g.map.len()) };
     if !ok {
-        eprintln!("gall: {} is not a dspark drafter (mainline layout?); \
-                   serving without drafts", d.display());
+        eprintln!("gall: {} is not a dspark drafter; serving without \
+                   drafts (delete it and run gall up)", d.display());
     }
     ok
 }
