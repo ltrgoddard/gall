@@ -81,13 +81,13 @@ impl Snaps {
         s
     }
 
-    // a file of an older layout, or a write cut short: never read again
+    // a file of an older layout or of another model file, or a write cut
+    // short: never read again
     fn dead(&self, p: &PathBuf) -> bool {
-        let mut b = [0; 12];
+        let mut b = vec![0; self.tag.len()];
         let ok = fs::File::open(p).and_then(|mut f| f.read_exact(&mut b));
-        ok.is_ok() && (b == [0; 12]
-            || b.starts_with(b"gall snap ")
-                && !self.tag.as_bytes().starts_with(&b))
+        ok.is_ok() && (b.iter().all(|&c| c == 0)
+            || b.starts_with(b"gall snap ") && b != self.tag.as_bytes())
     }
 
     // the head ([n, top, grow]) and tokens of a file, the reader at the
