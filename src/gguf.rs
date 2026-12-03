@@ -149,6 +149,7 @@ pub fn open(path: &str) -> Gguf {
             let (ty, off) = (c.u(4) as u32, c.u(8) as usize);
             let (e, b) = blk(ty);
             let len = dims.iter().product::<usize>() / e * b;
+            assert!(off + len <= map.len(), "gguf: {path} is cut short");
             Tensor { name, dims, ty, off, len }
         })
         .collect();

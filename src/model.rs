@@ -312,6 +312,8 @@ impl Model {
             let n = if i % 6 != 5 { SW * 2048 } else { n_ctx * 2048 };
             kvo.push(kvo.last().unwrap() + n);
         }
+        // cache offsets go to the kernels as u32, in halfs
+        assert!(kvo[48] < 1 << 32, "gall: a context of {n_ctx} is too long");
         let nk = n_ctx.max(1024) + 256;
         let pipes = KINDS.map(|k| (k, gpu.pipe(OPS, "", k))).into();
         Model {
