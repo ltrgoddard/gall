@@ -96,7 +96,7 @@ func power() {
     }, &o)
     CFRunLoopAddSource(CFRunLoopGetMain(),
         IONotificationPortGetRunLoopSource(n).takeUnretainedValue(),
-        .defaultMode)
+        .commonModes) // an open menu must not hold up a sleep
     notify_register_dispatch("com.apple.powermanagement.systempowerstate",
                              &tok, .main) { _ in
         let c = SCDynamicStoreCopyValue(nil,
