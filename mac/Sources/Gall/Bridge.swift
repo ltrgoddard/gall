@@ -181,8 +181,15 @@ func json(_ s: (any StringProtocol)?) -> [String: Any] {
                 try await call("getUpdates", ["timeout": 60, "offset": o],
                                t: 70)
             }
-            guard let us = try? await long!.value as? [[String: Any]] else {
-                await sleep(2)
+            let r = await long!.result
+            guard let us = try? r.get() as? [[String: Any]] else {
+                // a refusal (a wrong token, a second poller) says so
+                var w = 2.0
+                if case .failure(let e as No) = r {
+                    log("getUpdates: \(e.why)")
+                    w = e.wait ?? 30
+                }
+                await sleep(w)
                 continue
             }
             for u in us {
