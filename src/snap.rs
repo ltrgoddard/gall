@@ -120,10 +120,36 @@ impl Snaps {
         let ex = |e: &&(_, Toks, bool)| grow && e.2 && toks.starts_with(&e.1);
         let old = self.ix.iter().filter(ex).max_by_key(|e| e.1.len());
         let (o, a) = old.map_or((p.clone(), 0), |e| (e.0.clone(), e.1.len()));
-        if o != p {
-            fs::rename(&o, &p)?;
+        // a write that fails leaves no file and no entry: the next starts
+        // from nothing
+        let r = self.fill(m, toks, grow, (&o, &p), a);
+        self.ix.retain(|e| e.0 != p && e.0 != o);
+        if r.is_err() {
+            _ = fs::remove_file(&p);
+            return r;
         }
-        let f = fs::OpenOptions::new().create(true).write(true).open(&p)?;
+        self.ix.push((p, toks.to_vec(), grow));
+        // drop the least recently used
+        let age = |e: &(PathBuf, _, _)| fs::metadata(&e.0)?.modified();
+        self.ix.sort_by_key(|e| std::cmp::Reverse(age(e).ok()));
+        let mut n = [0; 2];
+        let (ix, out): (Vec<_>, Vec<_>) = self.ix.drain(..).partition(|e| {
+            n[e.2 as usize] += 1;
+            n[e.2 as usize] <= KEEP
+        });
+        self.ix = ix;
+        out.iter().for_each(|e| _ = fs::remove_file(&e.0));
+        Ok(())
+    }
+
+    // the file p of toks, from o (p, or a session's file that toks extend,
+    // which holds the rows before a)
+    fn fill(&self, m: &Model, toks: &[u32], grow: bool,
+            (o, p): (&PathBuf, &PathBuf), a: usize) -> io::Result<()> {
+        if o != p {
+            fs::rename(o, p)?;
+        }
+        let f = fs::OpenOptions::new().create(true).write(true).open(p)?;
         let mut w = BufWriter::with_capacity(1 << 20, f);
         w.write_all(&vec![0; self.tag.len()])?;
         let top = Some(m.top.wrapping_sub(m.pos) as u32).filter(|a| *a <= 12);
@@ -142,22 +168,7 @@ impl Snaps {
         let f = w.into_inner()?;
         f.set_len(self.at[0] + n as u64 * (self.at[1] + 4))?;
         f.sync_data()?;
-        f.write_all_at(self.tag.as_bytes(), 0)?;
-        self.ix.retain(|e| e.0 != p && e.0 != o);
-        self.ix.push((p, toks.to_vec(), grow));
-        // drop the least recently used
-        let age = |e: &(PathBuf, _, _)| fs::metadata(&e.0)?.modified();
-        self.ix.sort_by_key(|e| std::cmp::Reverse(age(e).ok()));
-        let mut n = [0; 2];
-        let (ix, out): (Vec<_>, Vec<_>) = self.ix.drain(..).partition(|e| {
-            n[e.2 as usize] += 1;
-            n[e.2 as usize] <= KEEP
-        });
-        self.ix = ix;
-        for e in out {
-            fs::remove_file(e.0)?;
-        }
-        Ok(())
+        f.write_all_at(self.tag.as_bytes(), 0)
     }
 
     // read snapshot i into m
