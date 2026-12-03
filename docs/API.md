@@ -88,9 +88,10 @@ text is JSON that fits the schema. The server checks `type`, `properties`,
 `anyOf`, and `oneOf`. It does not check other keywords. It also appends a
 system line with the schema to the prompt. GBNF grammars are not supported.
 
-With `top_logprobs` set to n, the answer has `logprobs` with the n likeliest
-first tokens and their log probabilities, as in the OpenAI API. Later tokens
-are not given. The field is in a whole answer, not in a stream.
+With `top_logprobs` set to n (20 at most), the answer has `logprobs` with
+the n likeliest first tokens and their log probabilities, as in the OpenAI
+API. Later tokens are not given. The field is in a whole answer, not in a
+stream.
 
 With a `reasoning_effort` of `none`, the answer starts as text, so the model
 does not think.

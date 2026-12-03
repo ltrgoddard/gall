@@ -185,7 +185,7 @@ impl fmt::Display for J {
     }
 }
 
-struct P<'a>(&'a [u8], usize);
+struct P<'a>(&'a [u8], usize, usize); // text, place, depth
 
 impl P<'_> {
     fn eat(&mut self, s: &str) -> bool {
@@ -235,7 +235,14 @@ impl P<'_> {
             }
         }
     }
+    // a body nested deeper would end the stack of its thread
     fn val(&mut self) -> Option<J> {
+        self.2 += 1;
+        let v = if self.2 > 256 { None } else { self.v() };
+        self.2 -= 1;
+        v
+    }
+    fn v(&mut self) -> Option<J> {
         Some(if self.eat("null") {
             J::Null
         } else if self.eat("true") {
@@ -281,7 +288,7 @@ impl P<'_> {
 
 impl J {
     pub fn parse(b: &[u8]) -> Option<J> {
-        let mut p = P(b, 0);
+        let mut p = P(b, 0, 0);
         let v = p.val()?;
         (!p.eat("\0") && p.1 == b.len()).then_some(v)
     }
@@ -756,7 +763,7 @@ fn sample(l: &[f32], p: &Sp, rng: &mut u64) -> u32 {
     }
     if p.min_p > 0.0 {
         let m = c.iter().fold(f32::MIN, |m, x| m.max(x.0));
-        c.retain(|x| x.0 >= m + p.min_p.ln() as f32);
+        c.retain(|x| x.0 >= m + p.min_p.min(1.0).ln() as f32);
     }
     let mut u = draw(rng);
     let pr = probs(&c, p.temp as f32);
@@ -867,12 +874,12 @@ fn raw(b: &[u8], i: &mut usize, s: &J, int: bool) -> Option<bool> {
             match b.get(*i) {
                 None => return Some(false),
                 Some(b'"') => break *i += 1,
-                Some(b'\\') => *i += 2,
+                Some(b'\\') => *i = b.len().min(*i + 2),
                 Some(0..32) => return None,
                 _ => *i += 1,
             }
         }
-        return (*i <= b.len()).then_some(true).or(Some(false));
+        return Some(true);
     } else if let Some(w) = ["true", "false", "null"].iter().find(|w| w.as_bytes()[0] == c) {
         let n = (b.len() - *i).min(w.len());
         *i += n;
@@ -967,7 +974,8 @@ fn request(c: &TcpStream) -> Option<(String, String, Vec<u8>, String)> {
         if h.is_empty() {
             break;
         } else if let Some(v) = h.strip_prefix("content-length:") {
-            n = v.trim().parse().ok()?;
+            // a length no body has would end the process at its vec
+            n = v.trim().parse().ok().filter(|&n| n <= 1 << 30)?;
         } else if h.starts_with("x-api-key:") {
             auth = format!("bearer {}", l.trim()[10..].trim());
         } else if h.starts_with("authorization:") {
@@ -1150,7 +1158,7 @@ impl Srv {
         let mut lg = self.lm.feed(&p[lg0..]);
         let t1 = Instant::now();
         // top_logprobs: the likeliest first tokens and their log chances
-        let tl = r["top_logprobs"].f().unwrap_or(0.0) as usize;
+        let tl = (r["top_logprobs"].f().unwrap_or(0.0) as usize).min(20);
         let lp = (tl > 0).then(|| {
             let m = lg.iter().fold(f32::MIN, |a, &b| a.max(b));
             let z = m + lg.iter().map(|l| (l - m).exp()).sum::<f32>().ln();
@@ -1738,4 +1746,15 @@ fn anthropic_requests_render_as_chat_completions() {
         "t1","content":"a"},{"role":"user","content":"go"}]}"#;
     let a = anth(&J::parse(a.as_bytes()).unwrap()).to_string();
     assert_eq!(p(&a), p(o));
+}
+
+#[test]
+fn odd_requests_do_not_panic() {
+    // a string that ends in a backslash still fits; a min_p over 1 keeps
+    // the best token; a body nested too deep is not json
+    let s = obj!["type" => "string"];
+    assert_eq!(fits(b"\"a\\", &mut 0, &s), Some(false));
+    let sp = Sp { temp: 1.0, top_k: 0.0, top_p: 1.0, min_p: 2.0 };
+    assert_eq!(sample(&[0.0, 1.0], &sp, &mut 1), 1);
+    assert_eq!(J::parse("[".repeat(100000).as_bytes()), None);
 }
