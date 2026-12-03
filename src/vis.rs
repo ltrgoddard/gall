@@ -57,7 +57,9 @@ pub fn decode(b: &[u8], max: usize) -> Option<(usize, usize, Vec<u8>)> {
             let n = |w: usize, h: usize| w.div_ceil(A) * h.div_ceil(A);
             while n(w, h) > max {
                 let f = (max as f64 / n(w, h) as f64).sqrt().min(0.99);
-                (w, h) = ((w as f64 * f) as usize, (h as f64 * f) as usize);
+                // a side of 1 stays: at 0 the count would pass as 0
+                let s = |x: usize| ((x as f64 * f) as usize).max(1);
+                (w, h) = (s(w), s(h));
             }
             let (w, h) = (w.max(1), h.max(1));
             let mut x = vec![255u8; w * h * 4];

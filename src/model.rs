@@ -397,7 +397,8 @@ impl Model {
     // the rows of image key, for stage() to copy in when a pass reads them;
     // false when one image is more than the store holds
     pub fn image(&mut self, key: u32, e: &[f32]) -> bool {
-        if e.len() / N > IMR {
+        // an id holds 12 bits of row (ids)
+        if e.len() / N > 4096 {
             return false;
         }
         self.ib.remove(&(key & 0x7ffff)); // what the store held may be another's
