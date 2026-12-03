@@ -31,7 +31,8 @@ fn ids(p: &str) -> Vec<u32> {
 
 fn f32s(p: &str) -> Vec<f32> {
     let b = fs::read(p).unwrap_or_default();
-    b.chunks(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect()
+    let f = |b: &[u8]| f32::from_le_bytes(b.try_into().unwrap());
+    b.chunks_exact(4).map(f).collect()
 }
 
 // kl(p || q) of two logit rows

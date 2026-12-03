@@ -1535,7 +1535,7 @@ impl Lm for Ink {
         let dir = crate::up::cache().join("img");
         let f = dir.join(format!("{key:016x}.{}", v.max));
         let e = crate::f32s(f.to_str().unwrap());
-        let e = if !e.is_empty() { e } else {
+        let e = if !e.is_empty() && e.len() % 2304 == 0 { e } else {
             let b = match url.split_once(";base64,") {
                 Some((_, b)) if url.starts_with("data:") => b64(b),
                 _ if url.starts_with("http") => {
@@ -1550,7 +1550,11 @@ impl Lm for Ink {
             let e = v.embed(w, h, &rgb);
             let b: Vec<u8> = e.iter().flat_map(|x| x.to_le_bytes()).collect();
             std::fs::create_dir_all(&dir).ok();
-            std::fs::write(&f, b).ok();
+            // whole or not at all: a file cut short would be read as rows
+            let t = f.with_extension("tmp");
+            if std::fs::write(&t, b).is_ok() {
+                std::fs::rename(t, &f).ok();
+            }
             let age = |p: &std::path::PathBuf| p.metadata().and_then(|m| m.modified()).ok();
             let mut old: Vec<_> = std::fs::read_dir(&dir).into_iter().flatten()
                 .flatten().map(|d| d.path()).collect();
