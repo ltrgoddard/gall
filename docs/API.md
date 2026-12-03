@@ -24,13 +24,14 @@ app’s one-second idle timer. The server starts unloaded; `/health` and
 `/v1/models` do not load it. If a server is already running, `gall up`
 leaves it alone; stop it before changing its flags.
 
-On first use, Gall downloads three files from
-`unsloth/Inkling-2-Mini-GGUF`: the UD-IQ3_XXS model (11.7 GB),
-`mmproj-F16.gguf` (0.6 GB) and `dspark-Inkling-2-Mini-Q8_0.gguf` (0.5 GB).
-It looks in the Hugging Face cache first, then `~/.cache/gall`.
-`GALL_MODEL` overrides the model path and skips the download; the vision
-encoder and drafter are read from the same directory. Gall supports this
-model architecture, not arbitrary GGUF models.
+On first use, Gall downloads three files from `unsloth/Inkling-2-Mini-GGUF`:
+the UD-IQ3_XXS model (11.7 GB), `mmproj-F16.gguf` (0.6 GB) and
+`dspark-Inkling-2-Mini-Q8_0.gguf` (0.5 GB). It looks in the Hugging Face
+cache first, then `~/.cache/gall`. If the vision encoder or the drafter
+cannot be fetched, the server starts without it, and the next `gall up`
+tries again. `GALL_MODEL` overrides the model path and skips the download;
+the vision encoder and drafter are read from the same directory. Gall
+supports this model architecture, not arbitrary GGUF models.
 
 | Command | Purpose |
 | --- | --- |

@@ -49,9 +49,13 @@ pub fn model() -> String {
         let url = format!("https://huggingface.co/{REPO}/resolve/{REV}/{f}");
         let c = Command::new("curl").args(["-fL", "-C", "-", "-o"])
             .arg(&part).arg(url).status();
+        // the server runs without the encoder or the drafter
         if !c.is_ok_and(|s| s.success()) {
-            eprintln!("gall: download failed; run again to resume");
-            exit(1)
+            eprintln!("gall: download of {f} failed; run again to resume");
+            if f == FILE {
+                exit(1)
+            }
+            continue;
         }
         fs::rename(part, &p).unwrap();
     }
