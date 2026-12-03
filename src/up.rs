@@ -29,6 +29,9 @@ pub fn model() -> String {
     let hit = fs::read_dir(hub).ok().into_iter().flatten()
         .flatten().map(|d| d.path().join(FILE)).find(|p| p.exists());
     let p = hit.unwrap_or(cache().join(FILE));
+    // one fetch at a time: two curls on a .part make a file of both
+    let l = fs::File::create(cache().join("fetch.lock")).unwrap();
+    unsafe { libc::flock(l.into_raw_fd(), libc::LOCK_EX) };
     // the head table (104 MB) that the drafter before mainline's needed
     for f in fs::read_dir(cache()).unwrap().flatten().map(|f| f.path()) {
         if f.extension().is_some_and(|e| e == "dr") {
