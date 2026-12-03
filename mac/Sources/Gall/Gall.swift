@@ -355,7 +355,9 @@ func alert(_ s: String) {
 
     // down parks the conversation; wait for the port to close, then up
     func restart() {
-        Task {
+        let j = job
+        job = Task {
+            await j?.value
             phase = "Restarting"
             await gall(["down"])
             for _ in 0..<600 {
