@@ -124,6 +124,6 @@ The header of `src/main.rs` lists the other commands, including `run`,
 
 The [engine notes](docs/ENGINE.md) and [drafter notes](docs/DRAFT.md) hold
 the measurements and implementation notes. Keep them current there, and
-keep the README tables in agreement with them. [Limits](docs/LIMITS.md)
+keep the README figures in agreement with them. [Limits](docs/LIMITS.md)
 holds the performance limit model, the outcome of each proposal
 and what is still open.

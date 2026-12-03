@@ -301,6 +301,27 @@ the 32 newest images on disk.
 
 ## Measurements and validation
 
+Recorded on a 24 GB M2 MacBook Air. Short-context rates are medians of
+interleaved runs on a warm machine, 23–24 November 2026; the other rows
+are individual runs on 21–22 November 2026, before the decode changes of
+23–24 November:
+
+| Work | Gall |
+| --- | ---: |
+| Generate at short context | About 25 tokens/s |
+| Generate a JSON schema answer, with the drafter | 31.7–31.9 tokens/s |
+| Generate a code edit, with the drafter | 35–36 tokens/s |
+| Generate prose, with the drafter | 23.1–23.4 tokens/s |
+| Generate at 10.5k context | 18.0 tokens/s |
+| Generate at 29.9k context | 16.2–16.5 tokens/s |
+| Read a 512-token prompt | 130 tokens/s |
+| Read a 10.5k-token prompt | 106 tokens/s |
+| First token with a saved prefix | 0.5–1.2 s |
+
+The fanless Air slows by roughly 10% after about 2.5 minutes of load. A
+configured 100k context is not a 100k throughput measurement; the
+longest measured generation context here was 29.9k tokens.
+
 Memory, long-context and vision results here and in the README are
 individual runs on 21–22 November 2026; decode and kernel rates are
 interleaved medians on a warm machine, 23–24 November 2026. The MacBook
