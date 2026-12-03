@@ -106,14 +106,18 @@ pub fn main(a: &[String]) {
         "log" => panic!("{}", Command::new("tail").arg("-f").arg(log).exec()),
         // the server parks, then exits: wait for it, so an up can follow
         "down" => {
-            if let Ok(p) = fs::read_to_string(&pid) {
-                let p = p.parse().unwrap();
+            // the pid of a server that died (a restart of the mac) may be
+            // another program's by now: only a gall is told to stop
+            let p = fs::read_to_string(&pid).unwrap_or_default();
+            let (p, mut n) = (p.trim().parse().unwrap_or(0), [0u8; 32]);
+            let l = unsafe { libc::proc_name(p, n.as_mut_ptr() as _, 32) };
+            if p > 0 && &n[..l as usize] == b"gall" {
                 unsafe { libc::kill(p, libc::SIGTERM) };
                 while unsafe { libc::kill(p, 0) } == 0 {
                     thread::sleep(Duration::from_millis(100));
                 }
-                fs::remove_file(pid).ok();
             }
+            fs::remove_file(pid).ok();
         }
         _ if up() => {}
         _ => {
