@@ -148,6 +148,13 @@ impl Tok {
         self.ids[s.as_bytes()]
     }
 
+    // the control tokens and those of printable ascii, newline and tab
+    pub fn ascii(&self) -> Vec<u32> {
+        let ok = |b: &u8| matches!(b, b' '..=b'~' | b'\n' | b'\t');
+        let a = |&i: &usize| self.ctl[i] || self.txt[i].iter().all(ok);
+        (0..self.txt.len()).filter(a).map(|i| i as u32).collect()
+    }
+
     // special: control token text in s becomes the control token
     pub fn enc(&self, s: &str, special: bool) -> Vec<u32> {
         let (mut out, mut a, mut i, b) = (vec![], 0, 0, s.as_bytes());

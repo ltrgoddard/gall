@@ -183,7 +183,21 @@ impl Dr {
         slice::<u8>(&self.sl[1])[k * n..][..n].copy_from_slice(o);
         let w = &self.g.data(w)[t * 512..][..512];
         slice::<u8>(&self.sl[2])[k * 512..][..512].copy_from_slice(w);
-        slice::<f32>(&self.b)[SW + k] = self.wb()[t];
+        self.bias(m, k);
+    }
+
+    // the bias of slot k: -inf at a token the model's head leaves out
+    // (Model::head), which the target could not take
+    fn bias(&self, m: &Model, k: usize) {
+        let t = slice::<u32>(&self.sl[0])[k];
+        let ok = m.only().is_none_or(|v| v.binary_search(&t).is_ok());
+        let b = if ok { self.wb()[t as usize] } else { f32::NEG_INFINITY };
+        slice::<f32>(&self.b)[SW + k] = b;
+    }
+
+    // after Model::head
+    pub fn mask(&self, m: &Model) {
+        (0..SL).for_each(|k| self.bias(m, k))
     }
 
     // toks, fed: the new ones take the ring's oldest slots (an image row

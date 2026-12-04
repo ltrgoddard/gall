@@ -75,6 +75,12 @@ impl Gpu {
         (&self.w[i].1, t.off - self.w[i].0)
     }
 
+    // b as the weights at file offset off, past those of the file
+    pub fn put(&mut self, off: usize, b: Buf) {
+        self.w.retain(|w| w.0 != off);
+        self.w.push((off, b));
+    }
+
     pub fn buf(&self, bytes: usize) -> Buf {
         self.dev.newBufferWithLength_options(bytes.max(16), SHARED).unwrap()
     }

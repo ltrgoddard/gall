@@ -125,6 +125,7 @@ pub struct Model {
     // ones a pass reads into im: the store holds a pass's images, not a chat's
     pub pend: HashMap<u32, Vec<f32>>,
     out: T,
+    hd: Option<(T, Vec<u32>, Vec<u32>)>, // head(): rows, ids, id of each row
     tn: u32,
     oq: u32,
     on: u32,
@@ -325,7 +326,7 @@ impl Model {
             sh: hb,
             kv: gpu.buf(2 * kvo[48]),
             cs: gpu.buf(4 * 48 * CS),
-            id: gpu.buf(4 * 16 * ROWS),
+            id: gpu.buf(4 * 16 * ROWS + 4 * 201024), // then head()'s ids
             l,
             emb: &g.t["token_embd.weight"],
             im: gpu.buf(4 * N * IMR),
@@ -333,6 +334,7 @@ impl Model {
             ib: HashMap::new(),
             pend: HashMap::new(),
             out: &g.t["output.weight"],
+            hd: None,
             tn,
             oq,
             on,
@@ -737,10 +739,14 @@ impl Model {
             self.on);
         // v . v to LGT + 1, for the scale of the logits
         k!("dots", [2, 1, 1], 576, 0, VR, 0, 0, 0, pos, BK, 0, 0, 0, LGT);
-        mv!("mv", self.out, X, LG, N, 201024);
+        mv!("mv", self.out, X, LG, N, self.out.dims[1]);
         let c = self.g.f("inkling2.final_logit_softcapping") as f32;
-        k!("amax", [1563, 1, 1], 32, LG, 200058, PT, LGT + 1, c.to_bits());
-        k!("best", [1, 1, 1], 1024, PT, 1563, 8);
+        // head(): its rows, and the ids after id's rows
+        let ix = 16 * ROWS - io / 4;
+        let (nv, ix) = self.hd().map_or((200058, 0), |h| (h.2.len(), ix));
+        let ng = nv.div_ceil(128);
+        k!("amax", [ng, 1, 1], 32, LG, nv, PT, LGT + 1, c.to_bits());
+        k!("best", [1, 1, 1], 1024, PT, ng, 8, ix);
         ops
     }
 
@@ -845,6 +851,49 @@ impl Model {
         slice::<u32>(&self.id)[8]
     }
 
+    // a head over the rows ids (ascending) alone, or the whole (None): the
+    // logits of the others are -inf, the greedy id is one of ids. the rows
+    // are copied once, to a buffer the gpu finds at a file offset past the
+    // end (gpu.w). a pass of 3 rows or more rounds a row by its place mod
+    // 16 (drm.metal XT), so token t goes to a row 16q + t % 16: the same
+    // bits. a class short of rows repeats its last token
+    pub fn head(&mut self, ids: Option<&[u32]>) {
+        self.idle();
+        self.pre = None;
+        let o = &self.g.t["output.weight"];
+        self.out = o;
+        let Some(ids) = ids else { return };
+        if self.hd.as_ref().is_none_or(|h| h.1 != ids) {
+            let mut c: [Vec<u32>; 16] = Default::default();
+            ids.iter().for_each(|&t| c[t as usize % 16].push(t));
+            let q = c.iter().map(Vec::len).max().unwrap().next_multiple_of(2);
+            let r: Vec<u32> = (0..16 * q).map(|i| {
+                let c = &c[i % 16];
+                *c.get(i / 16).or(c.last()).expect("a class mod 16")
+            }).collect();
+            let (n, off, nr) = (o.row(), 1 << 60, r.len());
+            let b = self.gpu.buf(n * nr);
+            for (d, &t) in slice::<u8>(&b).chunks_mut(n).zip(&r) {
+                d.copy_from_slice(&self.g.data(o)[t as usize * n..][..n]);
+            }
+            self.gpu.put(off, b);
+            let (name, ty, dims) = (o.name, o.ty, vec![N, nr]);
+            let t = Tensor { name, dims, ty, off, len: n * nr };
+            slice::<u32>(&self.id)[16 * ROWS..][..nr].copy_from_slice(&r);
+            self.hd = Some((Box::leak(Box::new(t)), ids.to_vec(), r));
+        }
+        self.out = self.hd.as_ref().unwrap().0;
+    }
+
+    fn hd(&self) -> Option<&(T, Vec<u32>, Vec<u32>)> {
+        self.hd.as_ref().filter(|h| std::ptr::eq(h.0, self.out))
+    }
+
+    // the ids of head(), if it is in use
+    pub fn only(&self) -> Option<&[u32]> {
+        self.hd().map(|h| &h.1[..])
+    }
+
     // logits of the last step, unpadded vocabulary, after the softcap
     pub fn logits(&self) -> Vec<f32> {
         self.logits_row(0)
@@ -853,7 +902,11 @@ impl Model {
     // those of activation row r of a batched pass (dr.rs)
     pub fn logits_row(&self, r: usize) -> Vec<f32> {
         let n = self.g.u("inkling2.vocab_size_unpadded");
-        slice::<f32>(&self.a)[r * self.rs() + LG..][..n].to_vec()
+        let l = &slice::<f32>(&self.a)[r * self.rs() + LG..];
+        let Some((_, _, v)) = self.hd() else { return l[..n].to_vec() };
+        let mut o = vec![f32::NEG_INFINITY; n];
+        v.iter().zip(l).for_each(|(&t, &x)| o[t as usize] = x);
+        o
     }
 
     // a region of the activations by ref dump name

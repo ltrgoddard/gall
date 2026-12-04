@@ -606,6 +606,7 @@ kernel void best(U p [[buffer(0)]], A a [[buffer(1)]],
   if (t) return;
   for (uint i = 0; i < 32; i++)
     if (bv[i] > b || (bv[i] == b && bi[i] < k)) b = bv[i], k = bi[i];
+  if (p[3]) k = id[p[3] - gp.z * 16 + k]; // a head over some rows
   id[p[2]] = id[p[2] + 1] = k;
 }
 

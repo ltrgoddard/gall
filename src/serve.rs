@@ -2,7 +2,8 @@
 // queue, one at a time.
 //   gall serve <gguf> [--port 9940] [--host 127.0.0.1] [--ctx 102400]
 //             [--effort none] [--alias inkling-2-mini] [--api-key-file F]
-//             [--idle-unload SECONDS] [--no-draft] [--dummy [answer]]
+//             [--idle-unload SECONDS] [--no-draft] [--ascii]
+//             [--dummy [answer]]
 // POST /v1/chat/completions or /v1/messages (anthropic, see anth()), stream
 // or not, GET /v1/models, POST /park, GET /health ({status, loaded, busy,
 // last: the timings of the last chat}). with a key, all but /health need
@@ -70,6 +71,8 @@ pub trait Lm {
     fn greedy(&mut self, _on: bool) {}
     // keep the checkpoint through the feeds that follow
     fn pin(&mut self, _on: bool) {}
+    // logits of these tokens alone (ascending), the rest -inf; None: all
+    fn head(&mut self, _ids: Option<&[u32]>) {}
 }
 
 // an Lm that load() makes again on first use after park()
@@ -135,6 +138,9 @@ impl Lm for Lazy {
     }
     fn greedy(&mut self, on: bool) {
         self.get().greedy(on)
+    }
+    fn head(&mut self, ids: Option<&[u32]>) {
+        self.get().head(ids)
     }
     fn pin(&mut self, on: bool) {
         self.get().pin(on)
@@ -1240,6 +1246,7 @@ struct Srv {
     auth: Option<String>, // "bearer KEY", lowercase as request() reads it
     sp: Sp,
     t: [u32; 5], // model, thinking, text, tool json, end
+    ascii: (bool, Vec<u32>), // --ascii, and the tokens it allows
     next: Vec<u32>, // the start of the next request, to feed while idle
 }
 
@@ -1398,6 +1405,9 @@ impl Srv {
         self.fed.extend(&p);
         self.lm.draft();
         self.lm.greedy(js.is_none() && sp.temp <= 0.0);
+        // "ascii": text of printable ascii, newline and tab (Tok::ascii)
+        let only = match r["ascii"] { J::Bool(b) => b, _ => self.ascii.0 };
+        self.lm.head(only.then_some(&self.ascii.1));
         // a system region fed from its start keeps the checkpoint at its
         // end, so that requests which share it and differ after it, such as
         // questions about images, go back there and feed only the rest
@@ -1887,6 +1897,13 @@ impl Lm for Ink {
     fn pin(&mut self, on: bool) {
         self.0.pin = on;
     }
+    fn head(&mut self, ids: Option<&[u32]>) {
+        let c = self.0.only().is_some() != ids.is_some();
+        self.0.head(ids);
+        if let Some((d, ..)) = self.5.as_ref().filter(|_| c) {
+            d.mask(&self.0)
+        }
+    }
     fn image(&mut self, url: &str) -> Result<Range<u32>, String> {
         let v = self.3.as_ref().ok_or("no mmproj file beside the model")?;
         let mut h = std::hash::DefaultHasher::new();
@@ -2031,6 +2048,7 @@ pub fn main(a: &[String]) {
     let l = TcpListener::bind((host.as_str(), port)).unwrap();
     let mut s = Srv {
         lm,
+        ascii: (a.iter().any(|x| x == "--ascii"), tok.ascii()),
         tok,
         fed: vec![],
         next: vec![],
