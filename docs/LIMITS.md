@@ -95,9 +95,10 @@ decode rates by format, G weights/s before and after: IQ3_XXS 142 ->
 - drafted prose is about level with serial decode (0.97-1.05 of its
   rate). the controller must keep it at or above serial; that work is
   not done.
-- a grammar for tool calls built from the request's `tools` with the
-  existing schema matcher, for validity. forced runs would also need a
-  canonical form.
+- tool calls: the grammar, its drafts and copies into JSON strings are
+  done ([drafter notes](DRAFT.md#tool-calls)): a file write 32.3 -> 43.1
+  tokens/s. its limit is now the 8-row pass (about 150 ms at 1,500
+  tokens of context); passes of 9-13 rows for copied text are open.
 - IQ3_XXS and IQ2_S run about 1.2 ms over their floors together.
 - the small-kernel chain runs about 3 ms over its floor.
 - cooling: throughput falls 10% after 2.5 minutes; a thermal pad to the

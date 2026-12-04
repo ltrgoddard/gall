@@ -75,6 +75,13 @@ that base URL. The server supports these endpoints:
 - `POST /park`, which saves the conversation and unloads the model after
   the current chat.
 
+With `tools` in a request, a tool call always names one of the tools and
+its arguments always fit that tool's `parameters` schema, with every
+`required` key. The checked keywords are those of `response_format`.
+`tool_choice` of `"required"`, or of one function by name, opens the
+answer as a call with no thinking and no text before it; a named choice
+also limits later calls of the answer to that tool.
+
 The server runs one chat at a time. Other chats wait in a queue, and
 `/health` and `/v1/models` answer during a chat.
 
@@ -132,7 +139,9 @@ it with Bricolage, set `BRIC_URL=http://127.0.0.1:9940/v1/messages` and
 - `max_tokens`, `temperature`, `top_p`, `top_k`, `stop_sequences` and
   `stream`.
 
-`tool_choice`, `metadata` and `cache_control` are ignored. A thinking
+- `tool_choice` of type `any` (a call is required) or `tool` (by name).
+
+`metadata` and `cache_control` are ignored. A thinking
 block has an empty `signature`. `usage.input_tokens` counts the whole
 prompt, including the cached part. `/v1/messages/count_tokens` is not
 supported.

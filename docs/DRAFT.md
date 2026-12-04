@@ -172,6 +172,50 @@ verified like any draft. Under `response_format`, a copy stops where the schema 
 accept it. On a code edit, 96–97% of copied rows were kept, about 6 rows
 a pass. A single minimum match of 3 or of 8 tokens kept 66% or 72–81%.
 
+## Tool calls
+
+A call is `NAME<|content_invoke_tool_json|>{"name":NAME,"args":{..}}`
+with no spaces and the keys of `args` in order, as the chat template
+writes the calls of earlier turns. With `tools` in the request the server
+keeps each token inside that form: the name is a prefix of a tool's name,
+the JSON fits the schema of the call, and the message ends only when the
+value is whole. A token that does not fit gives way to the likeliest one
+that does.
+
+The same form gives drafts, verified like any draft:
+
+- the rest of a name that only one tool has, the wrapper up to `"args":{`,
+  the next required key in order with its `:"`, and `}}` with the end of
+  the message when no key is left;
+- inside a string value, a copy of the prompt's text. The server reads the
+  string so far without its JSON escapes, finds where its last 24 or 12
+  bytes last occurred in the prompt (after a break, 8 bytes within 512 of
+  where the copy stood), and proposes what follows there, escaped again.
+  A copy by tokens breaks at each line of a file: a newline in a tool
+  result and `\n` in a JSON string are different tokens.
+
+On 4 December 2026 (`temperature` 0, reasoning off, about 1,500 tokens of
+context; one request each, the builds in turn):
+
+| Request | Before | Now |
+| --- | ---: | ---: |
+| Write a 65-line file with one name changed (915 tokens), tokens/s | 32.3 | 43.1 |
+| its rows ahead kept, of those verified | 534 of 571 | 744 of 757 |
+| Edit by `old_string` and `new_string` (3 calls), tokens/s | 31.1 | 27.7-36.3 |
+| its calls with the required `path` | 0 of 3 | 3 of 3 |
+| One shell command (79 tokens), tokens/s | 29.6 | 31.4 |
+
+A second round ran on a warm machine with another program on the GPU and
+gave 27.6 for both builds of the write, so the rates are one round. In
+the write, 94 of 130 passes kept all 7 drafts: the drafts are no longer
+its limit, the 8-row pass is. `PROF=1 gall dr --tv 8 --at 1500` on
+`ref/2k` gave about 150 ms for that pass, 53 tokens/s if every row holds;
+`score` and `gather` take 15.5 ms of it, against 2.8 at 34 tokens.
+
+With `tool_choice` `"required"` the same requests gave no text before
+the call: the write 898 tokens at 43.5 tokens/s, the edit one call of 128
+tokens at 39.1.
+
 ## Batched kernels
 
 `uni` sorts expert slabs by how many rows of a pass use them, in three
@@ -340,10 +384,11 @@ drafter opened in 0.34 seconds the first time after the download and in
 
 - Drafted prose is about level with serial decode. The controller should
   keep it at or above the serial rate; that work is not done.
-- Tool calls have no grammar. One built from the request’s `tools` with
-  the existing schema matcher would make them valid. Tokens forced by a
-  grammar would also need a canonical form: of 201 constrained positions,
-  none allowed exactly one token.
+- More than 8 rows in a pass of copied text. The conv ring allows 13;
+  with nearly every row kept, as in a copied string, the 5 more rows cost
+  about 11 ms each against 19 ms a row at 8 (an estimate).
+- Optional keys of a tool call are not drafted, and a copy runs past the
+  end of a string by up to 7 tokens.
 - Sampled proposals with the corresponding acceptance rule could improve
   acceptance at higher temperatures; current proposals use argmax.
 - Saving drafter context could improve acceptance just after a restore,
