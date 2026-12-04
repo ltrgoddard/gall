@@ -34,6 +34,15 @@ a fixed marker and ends it with one stop token needs no escapes and no
 tool-call parser. The model is trained on JSON tool calls, so a few-shot
 prompt or a fine-tune must teach the new form.
 
+For short commands the fixed part dominates: `{"command": ...}` adds 8
+tokens to commands of 4-14 tokens, before the template's own tool-call
+markers. The wrapper is predictable, so drafts keep most of it at a
+fraction of a step a token. A few-shot prompt is prefilled once into a
+saved prefix. The open cost is quality: one extra step from a malformed
+or worse command costs more than the wrapper saves in many steps.
+Compare both forms on one task set, with drafts on, by time and
+success.
+
 ### No prose
 
 With reasoning off and no text between commands, each step is the
