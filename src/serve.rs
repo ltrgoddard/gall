@@ -1305,8 +1305,22 @@ impl Srv {
         let pick = tc["function"]["name"].s().or(tc["name"].s());
         fns.retain(|t| pick.is_none_or(|p| t.0 == p));
         let must = !fns.is_empty() && (pick.is_some() || tc.s() == Some("required"));
+        // with one tool to call, the call's opening as far as it is known
+        // (ahead) joins the prompt
+        let mut open = vec![];
         if must {
             o += "<|message_model|>";
+            if let [(name, s)] = &fns[..] {
+                while let (x, false, _) = ahead(&open, name, s) {
+                    if x.is_empty() {
+                        break;
+                    }
+                    open.extend(x);
+                }
+                o += name;
+                o += "<|content_invoke_tool_json|>";
+                o += &String::from_utf8_lossy(&open);
+            }
         } else if quiet {
             o += "<|message_model|><|content_text|>";
         }
@@ -1446,6 +1460,9 @@ impl Srv {
         let (mut st, mut n, mut sent, mut sq) =
             (if must { model } else if quiet { text } else { 0 }, 0, [0; 2], J::Null);
         let mut b = [vec![], vec![], vec![], vec![]]; // thinking, text, name, tool
+        if !open.is_empty() {
+            (st, b[2], b[3]) = (tool, fns[0].0.as_bytes().to_vec(), open);
+        }
         let mut calls = vec![];
         let (o0, mut at) = (o, (0, (0, 0, 0)));
         let mut cp = Cp(HashMap::new());
