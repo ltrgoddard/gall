@@ -115,8 +115,8 @@ one `sed` failed with an error. Of the 8 duckdb results, the box header
 (the first 4 lines, at best predictable from the column names in the
 SQL) is 29% of the characters; the rest are values. In 36 tool turns,
 no result was predicted whole, and the tool itself ran for 0.01-0.12 s
-(median 0.04-0.06 s a session), so the wait to hide is small. Ruled out for this agent
-style.
+(median 0.04-0.06 s a session), so the wait to hide is small. Ruled
+out for this agent style.
 
 ## Fewer tokens to read
 
