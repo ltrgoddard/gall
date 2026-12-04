@@ -235,3 +235,42 @@ the prompt or the output so far, as the server's
 ```sh
 python3 tools/runs.py tests/short/tokens.txt tests/short/gen.txt
 ```
+
+## Agent turns
+
+`turns.py` runs real agent loops through `gall serve` (a temporary HOME
+and a free port, as `long.py`). The request has one `bash` tool,
+temperature 0, reasoning off, streaming and `max_tokens` 1024 (`--max`).
+The script runs each call itself in a temporary work directory, with a
+minimal environment, and cuts the output to its head and tail with a
+count of the characters cut (`--cap`, 4,000 characters). There is no
+network.
+
+- Task `db` makes a 4-table duckdb database (`setseed`, `range()`, nulls,
+  dates, orphan rows) and asks four questions: the schema, a revenue by
+  country, the top products, and a data-quality check.
+- Task `code` copies five repo files at commit `6f9f371` and asks for a
+  grep, an edit with a check run, and a rename.
+
+The work directory shows as `/work` in tool output and its files have
+fixed times. A first request loads the model and is not shown. Each turn
+prints prompt tokens, cached tokens, new tokens, first token in s (the
+server's `prompt_ms`), predicted tokens, tokens/s, tool s, wall s and the
+server log's draft counts and `snap`; the last line has the totals.
+`--turns` caps the turns of a task (30).
+
+```sh
+python3 tools/turns.py target/release/gall "$(gall model)" --dummy
+python3 tools/turns.py target/release/gall "$(gall model)" --record a.json
+python3 tools/turns.py target/release/gall "$(gall model)" --replay a.json
+```
+
+`--record F` saves each task's messages and the index of each request.
+`--replay F` sends the recorded requests in order, whatever the model
+answers (teacher forcing), and marks each answer `=` or `!` against the
+recorded one. Two builds then see identical inputs. Two live runs on one
+build gave identical transcripts (21 turns, 4 December 2026); a build
+that rounds differently can part from the recording after a near tie,
+and replay keeps the later inputs equal all the same.
+`--field K=JSON` adds a request field (repeat it for more), for example
+`--field 'tool_choice="required"'`. Other flags go to `gall serve`.
