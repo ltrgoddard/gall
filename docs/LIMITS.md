@@ -102,10 +102,13 @@ decode rates by format, G weights/s before and after: IQ3_XXS 142 ->
 - the small-kernel chain runs about 3 ms over its floor.
 - cooling: throughput falls 10% after 2.5 minutes; a thermal pad to the
   case or a cooled stand keeps the cool rate.
-- long copies at prefill cost: verify 32-64 copied tokens in one
-  prefill-shaped batch (9.25 ms a row against 16.9 in an 8-row pass). on
-  a code edit 82.6% of output tokens are in copy runs of 16+ and 59.4%
-  in runs of 64+ (`tools/runs.py`); on a quote rewrite 22.5% and none.
+- long copies at prefill cost: on a code edit 82.6% of output tokens are
+  in copy runs of 16+ and 59.4% in runs of 64+ (`tools/runs.py`); on a
+  quote rewrite 22.5% and none. the 9.25 ms a row of prefill holds only
+  for large batches (table below): a batch pays from 64 rows, so only
+  the runs of 64+ gain, and the pass needs a head for every row, their
+  logits, and a rollback past the 16-deep conv ring. estimate for the
+  code edit, not built: 28.5 -> about 25 ms a token.
 - drafts under sampling: proposals are argmax, so a sampled request
   keeps few. gumbel noise shared by the sampler and the drafter would
   keep them and leave the sample the model's own. hax sends no sampler
@@ -128,8 +131,98 @@ decode rates by format, G weights/s before and after: IQ3_XXS 142 ->
   want a quiet machine.
 - long context: a step gains 19 ms by 29.9k and is unmeasured at 60k;
   an 8-row pass costs 4.3 steps at 30k against 3.3 at short context.
-- lossy and untried: dropping chosen experts of small gate weight,
-  attention below Q8_0, a two-stage head.
+- lossy: dropping experts and attention below Q8_0 are measured below
+  and change greedy tokens; a two-stage head is untried.
+
+## measured on 4 December 2026
+
+one run each unless stated, with a browser drawing on the same GPU:
+serial decode gave 41.4 and 41.9 ms a token (`gall run`, 128 tokens of
+`tests/short`), so differences under about 3% do not show today.
+
+### where the peak is
+
+- serial decode, exact: 33 ms a token is the floor of its bytes (30
+  tokens/s). it runs at 39.5-41.9 ms, so 80-84% of that rate. what is
+  left is the small-kernel chain (about 3 ms), IQ3_XXS and IQ2_S
+  arithmetic (1.2 ms) and under 0.7 ms a kernel elsewhere. no reading
+  order gets under the floor: a token needs every byte it multiplies.
+- passes: 8 rows take 141 ms against a 67 ms floor of bytes, but the
+  3+ use slabs are bound by arithmetic, not bytes. from `PROF=1 gall dr
+  --tv 8` (two passes): IQ2_S tiles 9.3-11.5 ms for 2.1-2.5 ms of
+  bytes, about 480 G MAC/s; IQ3_XXS tiles 13.7-14.8 for 5.5-5.8, about
+  720. prefill tiles run 700-1,000. the IQ2_S tile at the IQ3_XXS rate
+  would save about 3 ms of a pass.
+- 3- and 4-use dots for IQ2_S, not built: 1 and 2 uses cost 1.7 and 2.5
+  times their bytes, so a use adds about 0.8; 3-4 uses come to 3.3-4.1
+  against the tile's 4.5, about 1.5 ms of an 8-row pass.
+- prefill by batch size, the first 1,025 tokens of `ref/2k`, GPU rate
+  in passes, two runs each:
+
+  | rows a pass | 16 | 32 | 64 | 128 | 512 |
+  | --- | ---: | ---: | ---: | ---: | ---: |
+  | tokens/s | 38.1-38.4 | 56.7-57.2 | 81.9-82.0 | 108-112 | 139-140 |
+  | ms a row | 26.1 | 17.6 | 12.2 | 9.1 | 7.2 |
+
+  a pass costs about 300 ms before its rows: at 16 rows an expert has
+  2.5 rows and is padded to an 8-column tile. an 8-row verify pass is
+  16.9 ms a row, so prefill-shaped verification pays from 64 rows.
+  dots for experts of 1-2 rows in prefill, as `uni` has in passes,
+  would lower that and the first-token time of a short prompt.
+
+beyond the exact floor the gains are in order: more rows kept a pass
+(the drafter and copies), tiles nearer the FMA rate in passes and
+prefill, then the lossy changes below, then cooling.
+
+### review of inkling-rs
+
+`MrPrinceRawat/inkling-rs` at 2d1f485 (30 November 2026) is a Rust and
+Metal engine for the same model with the `AD-Q4_K` file (16.5 GB). that
+file is not on this machine, so there is no throughput comparison. its
+structure is that of gall (mapped weights, one mat-vec dispatch for q,
+k, v, rel and gate, GPU greedy id, a dspark drafter). its batched verify
+has no tiles and its README gives serial decode as the faster. what it
+has and gall has not is lossy, and on by default there. each was put
+into gall for a teacher-forced check of 64 steps against the llama.cpp
+reference (`gall check`):
+
+| change | bytes a token | `ref/short` mismatches | kl mean |
+| --- | ---: | ---: | ---: |
+| none | 2.9 GB | 0 | 1.05e-4 |
+| experts kept 6,6,6,6,6 (prelude, passes 1-3, coda) | -0.33 GB | 1 | 2.41e-2 |
+| 8,4,6,8,8 | -0.24 GB | 1 | 2.48e-2 |
+| 4,4,4,4,4 | -0.65 GB | 4 | 8.02e-2 |
+| 6,2,4,6,6 | -0.57 GB | 5 | 8.42e-2 |
+| experts under 0.5 of the first's score dropped | by token | 5 | 1.09e-1 |
+| under 0.3 | by token | 4 | 3.00e-2 |
+| 6,2,4,6,6 and 0.5 (its default) | | 11 | 1.61e-1 |
+| Q8_0 attention at 6 bits | -0.28 GB | 0 | 5.55e-3 |
+| 5 bits | -0.39 GB | 2 | 5.60e-3 |
+| 4 bits (its default, Q4_0) | -0.52 GB | 2 | 1.34e-2 |
+
+a dropped expert had its gate weight set to 0 before the norm, and the
+score rule was applied to each expert past the second. the attention
+rows requantize each Q8_0 block of the 476 MB of attention tensors as
+inkling-rs does (scale max / 7.5 at 4 bits, no importance weights), in
+memory, read by the Q8_0 kernels. on `ref/2k` (`-ub 1`, baseline 0
+mismatches, kl 1.09e-3): 6 bits 2 and 2.45e-3, 5 bits 2 and 5.54e-3, 4
+bits 4 and 1.02e-2. one projection at 4 bits on `ref/short`: q 5.77e-3,
+k 3.91e-3, v 7.50e-3, output 8.01e-3 (2 mismatches), gate 3.31e-3, rel
+4.25e-3.
+
+at 87 GB/s the 4-bit attention would save about 6 ms a token and 5 bits
+4.5 ms; neither was built. every row changes 2-17% of greedy tokens
+or moves kl 20-1,500 times, so none is taken. the rest of it:
+
+- a two-tier head with a Cauchy-Schwarz certificate (the 32,768 rows of
+  greatest centred norm first): the bound ruled out below, centred. not
+  measured again; inkling-rs has it off.
+- a wavefront over the loop (token t in pass 3 with t+1 in pass 2 and
+  t+2 in pass 1 on one read of a core layer): it needs tokens t+1 and
+  t+2 before t ends, so drafts, and a 3-row pass already shares every
+  layer, not the core ones only.
+- halting after pass 1 or 2, a shared base with low-rank expert deltas,
+  vector quantization: each is another model. not measured.
 
 ## ruled out
 
