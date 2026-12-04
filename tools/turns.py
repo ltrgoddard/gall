@@ -4,15 +4,17 @@ sends the output back, at temperature 0 with reasoning off. Task db asks
 four questions about a small duckdb database; task code finds, edits and
 checks in a copy of five repo files (pinned at REV). No network; the
 work directory shows as /work in tool output and its files have fixed
-times, so runs match. A first request loads the model and is not shown. Prints
-per turn prompt tokens, cached, new, first token s, predicted tokens,
+times, so runs match. A first request loads the model and is not shown.
+Prints per turn prompt tokens, cached, new, first token s, predicted tokens,
 tokens/s, tool s, wall s and the server's draft counts; then totals.
 --record F saves the transcripts. --replay F sends the recorded requests
 whatever the model answers, and marks each answer = or ! against the
-recorded one, so two builds see the same inputs.
+recorded one, so two builds see the same inputs. --field K=JSON adds a
+request field (again for more); other flags go to gall serve.
 
 usage: python3 tools/turns.py GALL MODEL [--task db,code] [--turns 30]
-         [--cap 4000] [--max 1024] [--record F | --replay F] [serve flags]"""
+         [--cap 4000] [--max 1024] [--record F | --replay F]
+         [--field K=JSON]... [serve flags]"""
 import argparse, json, os, re, socket, subprocess, sys, tempfile, threading
 import time
 from http.client import HTTPConnection
@@ -100,6 +102,9 @@ def ask(port, msgs, a, log):
     q = {'model': 'inkling-2-mini', 'messages': msgs, 'tools': TOOLS,
          'temperature': 0, 'reasoning_effort': 'none', 'max_tokens': a.max,
          'stream': True, 'stream_options': {'include_usage': True}}
+    for f in a.field:
+        k, v = f.split('=', 1)
+        q[k] = json.loads(v)
     n, t0, text, calls, u, t = len(log), time.monotonic(), '', [], {}, {}
     h = HTTPConnection('127.0.0.1', port, timeout=3600)
     h.request('POST', '/v1/chat/completions', json.dumps(q))
@@ -176,6 +181,7 @@ def main():
     p.add_argument('--cap', type=int, default=4000)
     p.add_argument('--max', type=int, default=1024)
     p.add_argument('--record'), p.add_argument('--replay')
+    p.add_argument('--field', action='append', default=[])
     a, flags = p.parse_known_args()
     with tempfile.TemporaryDirectory() as home, socket.socket() as s:
         s.bind(('127.0.0.1', 0))
