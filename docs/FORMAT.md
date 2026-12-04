@@ -19,7 +19,7 @@ command costs to write. The format must therefore control both sides.
 | Raw commands, no JSON wrapper | yes | 12% fewer tokens out |
 | No prose, no reasoning | changes output | the largest, by task |
 | Bounded command output | changes input | prefill, by task |
-| Head over the format's tokens | yes, under the grammar | about 3 ms of 40 a token |
+| Head over the format's tokens | yes, under the grammar | about 1.8 ms of 40 a token |
 | Copy and shell drafts | yes | more rows kept a pass |
 | Drafter trained on the format | yes | more rows kept a pass |
 | Fine-tune of the main model | no | fewer tokens, better choices |
@@ -62,9 +62,10 @@ The head multiplies 0.46 G weights, about 3.6 ms of the 33 ms floor.
 Under a grammar that allows only a set of tokens, the logits of the
 other tokens are never used, so a head over the allowed rows gives the
 same tokens. The three files above use 502 distinct tokens of the
-vocabulary. A shortlist of printable ASCII tokens would keep perhaps a
-sixth of the rows and save about 3 ms a token (7-8%). The unconstrained
-case is ruled out in [limits](LIMITS.md): no bound excludes a row.
+vocabulary. About 103,000 of the 200,058 tokens are printable ASCII,
+so an ASCII grammar halves the head and saves about 1.8 ms a token
+(4-5%). Edits and writes need non-ASCII text, so for hax this is lossy.
+The unconstrained case is ruled out in [limits](LIMITS.md): no bound excludes a row.
 
 Forced tokens were ruled out for JSON (0 of 201 constrained positions
 allow one token). A custom format can have fixed keywords, but each
