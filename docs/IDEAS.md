@@ -141,8 +141,80 @@ fixed font and prefill it through the vision path. If a page of 2,000
 text tokens costs a few hundred image rows, prefill falls by that
 ratio. Paths and numbers must survive, so test exact recall of a line.
 
-Rule out: image rows for an 80 by 100 character page, and recall of
-one line from it.
+Ruled out on 5 December 2026: no density saves time with recall that an
+agent can trust. Not built into the server.
+
+`src/page.rs` draws text in Menlo (CoreText, gray, a fixed cell grid,
+long lines wrapped) and the server encodes an image url
+`text:SPEC\nTEXT` as that page (`gall page SPEC FILE OUT.pgm` writes the
+pixels). `tools/pages.py` asks 24 questions with exact answers about four
+tool results (a duckdb box table with 12-digit numbers, 16-digit hex,
+snake_case names and paths; 40 lines of `ls -l`; 80 lines of Rust; a
+`cargo build -v` log with a 1,149-character line), at temperature 0 with
+reasoning off. The material is 5,211 text tokens. Rows are the prompt
+rows of the four tool turns; SPEC is font size, cell width, line height,
+columns and lines, in pixels.
+
+| Tool result as | Rows | Of text | Right of 24 |
+| --- | ---: | ---: | ---: |
+| text | 5,485 | 1.00 | 19 |
+| 20 pt, 12 x 24 | 3,795 | 0.69 | 16 |
+| 18 pt, 11 x 22 | 3,239 | 0.59 | 13 |
+| 16 pt, 10 x 20 (2 cells a patch) | 2,783 | 0.51 | 14 |
+| 14 pt, 8 x 17 | 1,792 | 0.33 | 9 |
+| 14 pt, 8 x 17, light on dark | 1,804 | 0.33 | 5 |
+| 12 pt, 7 x 14 | 1,369 | 0.25 | 3 |
+| 10 pt, 6 x 12 | 1,096 | 0.20 | 5 |
+| 8 pt, 5 x 10 | 862 | 0.16 | 0 |
+
+The five misses as text are the model's own (it quotes the wrong line of
+the Rust file, or adds an `s`). The image misses are reading errors:
+transposed digits in 12-digit numbers (763919868597 as 769319868597, and
+502362513210 as 502362512310 at 14 and 16 pt), a dropped or added hex
+digit, `l` for `1` (`fcf2497cled6025d` at 16 and 18 pt), `svc1` for
+`svc2`, `p` for `f`, `slice::u8>` for `slice::<u8>`, a wrong row of the
+table, and the line above or below. Below 14 pt the answers are guesses.
+
+Time does not pay for the loss either. An image row costs a prefill row
+(7.2-9.2 ms) plus the encoder: 2.2-4.4 ms a row for a 156-row page here
+(`gall vis`, shared GPU), 3.8 at 208 rows and 5.5 at 768 in the
+[engine notes](ENGINE.md#vision), as attention in the encoder grows with
+the square of the patches. At 16 pt the four results cost about
+2,783 x 11.4 = 32 s against 5,485 x 7.2 = 39 s as text; at 20 pt the
+pages are slower than text. The density at which pages are clearly
+faster, 14 pt and below, is the density at which recall fails. The
+context saving is the row ratio in the table: 0.51 at 16 pt, 0.33 at
+14 pt.
+
+A hybrid that keeps the exact parts as text saves little: the words with
+a digit, `/` or `_` are 1,177 of the table's 1,716 tokens and 509 of the
+log's 830. In a listing (282 of 1,104) and code (134 of 1,561) they are
+few, but there the file names and the quoted lines were the misses.
+
+User messages, same material and harness:
+
+- Output pasted in a user message with the question as text: 20 of 24 as
+  text (5,358 rows), 14 of 24 as 16-pt pages (2,642 rows), the same
+  errors as above.
+- A whole short instruction as one page (20 tasks, `whole:` in
+  `pages.py`): at 16 pt, 15 right against 13 as text and 14 of 20
+  answers the same; the image answers are terser, but 17 + 26 + 8 gives
+  53 and `x7Q-k2z_9` is copied as `x70-k2z_9`. At 14 pt, 10 right
+  against 13, and 3471 is read as 3417. A short instruction also costs
+  more rows as a page than as text: one line is at least 40 pixels high.
+- The system prompt and tool definitions: prose is 4 characters a token,
+  so `docs/API.md` (2,370 tokens) is 1,334 rows at 14 pt and 1,796 at
+  16 pt. With the encoder this is no faster to load, and tool and
+  parameter names must be exact. Not tried.
+
+A request field and serve flag that swap tool results of a set length
+for pages were written and dropped with these results; the step to
+rebuild them is a function on the request before `prompt()` that turns
+long tool text into `text:` image parts (page urls are stable, so the
+prefix cache and the image cache hold). A larger or better vision model,
+or one trained on rendered text, would change the recall column; run
+`python3 tools/pages.py target/release/gall "$(gall model)" DIR text
+16,10,20,80,60,0` again.
 
 ### Skimmed rows
 
