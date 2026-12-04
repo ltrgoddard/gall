@@ -80,6 +80,82 @@ hit needs an equal context, and a reworded question changes it. The
 gain is then a copy source wider than the context, not answers without
 decode.
 
+Built 5 December 2026 (`src/memo.rs`): each answer is kept under a hash
+of its prompt, the newest 256 in `~/.cache/gall/memo`. At temperature 0
+the answer to an equal prompt is the draft, and every answer kept is a
+copy source: by 12 tokens in text, and by the last 24 or 12 bytes inside
+a call. The figures below are `tools/turns.py --replay b1.json`, one run
+each, with server drafts cut to 7 (see the next idea). The GPU was shared,
+so rounds (a serial step or a pass) are firm and times are not.
+
+- Same task again, with the answers of one live run of the db task kept:
+  3.25 tokens a round against 2.85 (2,200 and 2,087 tokens). Turn 1 had
+  an exact hit: 104 tokens in 15 rounds against 51.
+- An equal prompt can hold a stale answer. The kept answer came from a
+  run with other rounding, so the turn-2 draft broke at token 8. The
+  controller then stepped 25 tokens serially: 59 tokens in 32 rounds
+  against 20.
+- With drafts of the whole answer (not cut to 7), the exact hits of a
+  second run of my bash session went slower (171 tokens, 30 of 32 rows
+  kept against 135 of 164). `Dr::next` takes a copy only while it is
+  longer than what is left of the last one, so the rest of a long draft
+  goes to serial steps.
+
+### Known tokens of a tool turn
+
+The server's side of a short bash turn, measured 4-5 December 2026 with
+8-turn sessions (`duckdb ... -c "..."` calls with an optional
+`description`, canned results; one run each), the `b1.json` replay above,
+and a per-token trace (not committed).
+
+- Forced tokens. A call has 20 tokens from `<|content_invoke_tool_json|>`
+  to the `:"` of the first required key, and 4 in `"}}<|end_message|>`.
+  In every call of these runs, the next request's prompt reused the whole
+  generated answer. So the generated tokens equal the template's tokens,
+  and at each forced position the model's first choice was the canonical
+  token. As drafts at 0.99, all of them were kept. Feeding them as known
+  tokens would save nothing with 8-row passes: they are already rows of
+  passes that keep every row. Their cost is the count of passes: 3-4
+  passes of about 185 ms for the opening, 0.6-0.75 s a call.
+- The opening in the prompt (`tool_choice` by name, one tool): built and
+  removed. The 8 answers were the same text, and 41 tokens a call fell
+  to 20. The first token rose from 0.64-0.72 s to 0.93-1.38 s, because
+  the new prompt tail grew from 19 to 36 tokens and a prefill pass costs
+  about 0.5 s fixed. Wall time a turn went from 1.5-1.9 s to 1.6-2.7 s.
+- Feeding ahead: built. After `tool_calls`, while the client runs the
+  tool, the server feeds
+  `<|content_model_end_sampling|><|message_tool|>NAME<|content_text|>`
+  (4 tokens). First token on turns 2-5 of the bash session (same inputs):
+  1.12, 4.31, 1.60 and 2.13 s before; 0.94, 3.66, 1.42 and 1.32 s after.
+  Those rows now come from 1-row passes, not the prompt's batch, so their
+  rounding changes: the greedy text parted at turn 6 of the bash session.
+- Reuse: the next prompt reused every generated token in all turns, with
+  text before a call and with 3 parallel calls. One case does not: with
+  effort `none` the answer opens a text block, and an empty one before a
+  call is not in the template's rendering (seen on `--dummy`, not fixed).
+- The snapshot write is on a turn's path only for a session's first
+  request (a system region of 512+ tokens) or a branch from a stored
+  prefix. At park it took 0.15-0.34 s here.
+- Drafts from earlier calls: built. After the forced tokens, the rest of
+  an earlier call, found by the last 24 or 12 bytes of the call so far
+  in the prompt or in past answers, is drafted to its
+  `<|end_message|>`. This covers the command prefix, the `\"` and `\n`
+  escapes, and the optional keys that the last call had. A string falls
+  back to the copy from the prompt's text when fewer than 24 bytes
+  matched. Bash session, turn 2 (3 calls, 161 tokens): 49 rounds in the
+  calls before, 29 after. Turn 3: 31 and 24. `b1.json` replay: 2.69
+  tokens a round before, 2.85 after; rows kept 1,254 of 1,474 against
+  1,347 of 1,643. Decode took 38.6 and 36.8 ms a token, against serial
+  steps of 54.1 and 52.4 ms in the same runs. With all of these changes,
+  6 of the 21 replayed answers differ from the recording, all at near
+  ties, against 0 of 21 for the build before.
+- The rest of a word from the prompt (`cou` to `ntry`): built and
+  removed. 13 of 39 such short drafts held.
+- What is left: SQL that is new to the session gets only dspark's
+  drafts, at about 3 tokens a pass. The wrapper waits for passes longer
+  than 8 rows. Server drafts are cut to 7 until `Dr::next` keeps what is
+  left of a copy.
+
 ### Drafts from hidden-state lookup
 
 Each verified token is a free label: the block 7 state and the tokens
