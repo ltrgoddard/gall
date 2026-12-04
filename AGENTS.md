@@ -42,7 +42,8 @@ swift build -c release --package-path mac && mac/test
 ```
 
 `mac/test` runs the Telegram bridge against stubs in a temporary home.
-`tools/memory.py` measures the server footprint in each phase. The `ref/`
+`tools/memory.py` measures the server footprint in each phase. `tools/calls.py`
+times tool calls with long arguments. The `ref/`
 directory holds reference dumps from the llama.cpp build in `llama/`; see
 [reference tools](tools/README.md). The header of `src/main.rs` lists the
 other commands.

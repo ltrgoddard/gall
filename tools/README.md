@@ -209,6 +209,20 @@ or `seed`, so the server uses the model's `general.sampling` values:
 temperature 1.0, top_k 0, top_p 1.0, min_p 0.0. Without `--dummy` the
 server loads the model and takes the GPU lock.
 
+## Tool calls
+
+`calls.py` sends three requests with tools at temperature 0 with
+reasoning off: a whole-file write, an edit by old and new string, and one
+shell command. For each it prints the generated tokens, tokens/s, each
+call with the length of each argument (`BAD` when the arguments are not
+JSON), and the server's count of drafts and rows kept. `MUST=1` sends
+`tool_choice` `"required"`. The results are in the
+[drafter notes](../docs/DRAFT.md#tool-calls).
+
+```sh
+python3 tools/calls.py target/release/gall "$(gall model)"
+```
+
 ## Copy runs
 
 `runs.py` reads a prompt and an output as token IDs, one per line (as in
