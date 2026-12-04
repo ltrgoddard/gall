@@ -337,6 +337,47 @@ after the projection, so the table holds the values before the conv.
 Rule out: read `model.rs` for a conv over positions before the first
 projections of block 0.
 
+Built, 4 December 2026 (`T0`, slots of the table, default 4,096; 0
+turns it off). Nothing before the projections reads another position:
+the embedding row, its norm, and block 0's mix and norm (one block in
+the stack, so the softmax weight is exactly 1, and no conv on that
+input) depend on the id only. The conv on k and v is in `post`, after
+the table. So q, gate, k, v and rel (8,576 floats, 34 KB) are a
+function of the id.
+
+In `step()` the token is the GPU's own greedy id (`Model.greedy`), so
+the lookup is on the GPU: `look` (ops.metal) finds id mod 4,096 in a
+direct-mapped table, copies the row in on a hit, and writes the grids
+of the five mat-vecs, which run as indirect dispatches with no groups
+on a hit. `fill` stores the row on a miss. The table is 140 MB.
+
+- bits: `gall run` of 128 tokens on `tests/short`, `--vt 0.01,0.01`
+  (the second decode of the same tokens hits the table on every
+  step): the hash of every step's logits is the same with `T0=0` and
+  with the table, in both decodes, in all runs; the tokens are those of
+  the build before. `gall check` on `ref/short -n 64` and `ref/2k`
+  prints the same figures with `T0=0` and with the table (0
+  mismatches, kl mean 1.05e-4 and 9.90e-4).
+- bytes: block 0's projections are 19.3 MB (q is Q6_K, the rest Q8_0),
+  0.22 ms at 87 GB/s. A direct-mapped table of 4,096 hits 72% of the
+  tokens of `ref/2k` and 84% of `ref/8k` (simulated over the token
+  files), so the estimate is 0.16-0.19 ms a token, 0.4-0.5%.
+- time: under the 3% that shows on this machine today, with four
+  other agents on the GPU. Three interleaved pairs, GPU ms a token,
+  first decode and second: `T0=0` 45.6/47.7, 44.4/45.6, 45.2/47.4;
+  table 40.0/40.1, 43.7/45.7, 45.6/46.8. Medians 45.2/47.4 against
+  43.7/45.7; the pairs spread more than the estimate, so the gain is
+  not shown.
+
+Prefill and passes do not use the table. Prefill (`pf.rs`) runs block
+0 as a mat-mat over the batch, where the weight read is shared by all
+rows; a hook there would gather the hit rows from the table and run
+the tile on the misses only, which saves arithmetic, not bytes. A pass
+(`dr.rs`) reads the weights once for its 1-8 rows, so it skips the
+read only when every row hits: a per-row `look` and one indirect grid
+for the tile, for at most 0.22 ms of a pass of 40-140 ms. Neither is
+worth its code.
+
 ### Columns the activation zeroed
 
 If the expert activation gives exact zeros, the matrix after it needs
@@ -347,6 +388,19 @@ applies to an attention gate that closes exactly.
 Rule out: a histogram of exact zeros after `act` and at the gate over
 96 tokens.
 
+Ruled out, 4 December 2026. Over 96 greedy tokens (all 48 visits, the
+8 x 1,152 outputs of `act` and the 3,072 gated outputs of `merge`):
+
+| prompt | `act` exact zeros | under 1e-3 of max | gate exact zeros |
+| --- | ---: | ---: | ---: |
+| `tests/short` | 63 of 42.5 M | 14.4% | 0 of 14.2 M |
+| `ref/2k` | 80 of 42.5 M | 13.2% | 0 of 14.2 M |
+
+The activation is smooth (tanh times sigmoid), so an exact zero needs
+a zero input, and the gate is a sigmoid that underflows only below
+-88. A kernel that skips exact zeros skips nothing. Skipping the small
+values is lossy and was not built.
+
 ### One dispatch a token
 
 The small-kernel chain runs 3 ms over its floor, and the cost is each
@@ -354,6 +408,34 @@ kernel's own latency. One persistent kernel could run the whole token:
 its threadgroups read a program of phases and wait on an atomic counter
 in a shared buffer. Metal does not promise that all threadgroups run at
 once, so a phase could stall; the test is whether it does on this GPU.
+
+Ruled out, 4 December 2026, by a small experiment (a Swift program, not
+kept): 200 phases, in each a group reads what another group wrote in
+the phase before, against 200 dispatches of the same work with a
+barrier between them in one concurrent encoder. µs a phase, best of
+two:
+
+| groups x threads | dispatches | one kernel, counter |
+| --- | ---: | ---: |
+| 8-64 x 32 | 1.17-1.21 | 0.97-1.03 |
+| 128 x 32 | 1.28 | 1.24 |
+| 256 x 32 | 1.41 | 1.98 |
+| 512 x 32 | 1.72 | 3.74 |
+| 1,024 x 32 | 2.55 | stalls |
+
+- All groups run at once up to 512 x 32 (and 64 x 256); at 1,024 x 32
+  the waiting groups hold the GPU and the rest never start. A mat-vec
+  of the chain has up to 1,563 groups, so a persistent kernel would
+  have to loop over its tiles.
+- The counter must be read with an atomic add of 0. A relaxed atomic
+  load in the wait loop never saw the other groups' adds: every phase
+  ran to the spin limit (time grew 10 times with the limit).
+- A phase boundary costs about 1 µs either way. Over the about 1,000
+  dispatches of a token the counter saves at most 0.2 ms, and it is
+  slower at 256 groups or more. The chain's 3 ms over its floor is the
+  latency inside each small kernel (dependent loads, one threadgroup
+  sums), which one kernel does not remove. The bar to build it was 1.5 ms a
+  token, so it was not built.
 
 ### Head beside the next token
 
@@ -364,6 +446,31 @@ readers.
 
 Rule out: a CPU read loop over 1 GB beside `gall run`; if decode slows
 by the CPU's share, the bus is full and the idea is dead.
+
+Ruled out, 4 December 2026. `gall run` of 192 tokens on `tests/short`,
+alone and with 4 CPU threads that read 1 GB in a loop (NEON adds),
+started when decode starts, three interleaved pairs on a shared
+machine. A token reads 2.9 GB.
+
+| run | alone, GPU ms | beside the reader | reader GB/s |
+| --- | ---: | ---: | ---: |
+| 1 | 64.8 | 73.8 | 38.5 |
+| 2 | 52.3 | 70.6 | 40.4 |
+| 3 | 44.5 | 69.9 | 41.1 |
+
+The reader alone ran at 53.3 GB/s. Beside it decode fell from 45-65
+GB/s to 39-42 GB/s, and the two together came to 78-83 GB/s, under
+the 87 GB/s that the GPU reaches alone. The bus has no room for a
+second reader, so the head and the next token's block 0 cannot overlap
+for a gain.
+
+The variant with no CPU is done in part: with `Model.greedy`, `step()`
+commits the next token before the wait, on the GPU's own greedy id, so
+its whole body runs straight after the head and only its head waits
+for the CPU (the event). What is left is to start block 0 before the
+head ends, which needs a guess (the drafter) and a second reader of the
+bus at the same time, and the test above says the reads only share
+87 GB/s.
 
 ## Weighed and dropped
 
