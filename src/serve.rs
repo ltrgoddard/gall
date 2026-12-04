@@ -900,6 +900,179 @@ fn raw(b: &[u8], i: &mut usize, s: &J, int: bool) -> Option<bool> {
     }
 }
 
+// ---- tool calls: NAME<|content_invoke_tool_json|>{"name":NAME,"args":{..}}
+// with no spaces and the keys of args in order, as prompt() writes a call
+
+// each tool's name and the schema of its call
+fn tools(r: &J) -> Vec<(String, J)> {
+    let t = r["tools"].a().iter().filter_map(|t| {
+        let f = if t["function"] == NULL { t } else { &t["function"] };
+        let n = f["name"].s()?;
+        Some((n.to_string(), obj!["type" => "object", "properties" => obj![
+            "name" => obj!["const" => n],
+            "args" => f["parameters"].or(obj!["type" => "object"])],
+            "required" => vec![J::from("name"), "args".into()],
+            "additionalProperties" => false]))
+    });
+    t.collect()
+}
+
+// how the call x of tool `name` (schema s) goes on: the bytes that must or
+// are likely to follow, whether the call ends after them, and the start
+// of the string value x ends in. the next key is the next required one in
+// order; all keys seen, the call closes
+fn ahead(x: &[u8], name: &str, s: &J) -> (Vec<u8>, bool, Option<usize>) {
+    let pre = format!("{{\"name\":{},\"args\":{{", J::from(name)).into_bytes();
+    let n = x.len().min(pre.len());
+    if x[..n] != pre[..n] {
+        return (vec![], false, None);
+    }
+    // st: 1 a key comes, 3 in a key, 4 after it, 2 after a value, 5 args
+    // closed, 6 the call closed, 0 in a value
+    let (mut keys, mut d, mut st, mut q, mut a) = (vec![], 1, 1, false, 0);
+    let mut i = pre.len();
+    while i < x.len() {
+        match x[i] {
+            b'\\' if q => i += 1,
+            b'"' if q => {
+                q = false;
+                st = match (d, st) {
+                    (1, 3) => 4,
+                    (1, _) => 2,
+                    _ => st,
+                };
+                if st == 4 {
+                    keys.push(&x[a..i]);
+                }
+            }
+            _ if q => {}
+            b'"' => {
+                (q, a) = (true, i + 1);
+                st = if d != 1 { st } else if st == 1 { 3 } else { 0 };
+            }
+            b'{' | b'[' => d += 1,
+            b'}' | b']' => {
+                d -= 1;
+                st = [6, 5, 2, st][(d + 1).clamp(0, 3) as usize];
+            }
+            b',' if d == 1 => st = 1,
+            _ if d == 1 => st = 0,
+            _ => {}
+        }
+        i += 1;
+    }
+    let (ps, mut o) = (&s["properties"]["args"], pre[n..].to_vec());
+    if i > x.len() {
+        return (o, false, None);
+    }
+    let J::Obj(pr) = ps["properties"].or(obj![]) else { return (o, false, None) };
+    let mut left: Vec<&str> = pr.iter().map(|p| &*p.0).collect();
+    // the keys come in order: those past the last one are left
+    left.retain(|k| keys.iter().all(|s| *s < k.as_bytes()));
+    left.sort();
+    let req = |k: &&str| ps["required"].a().iter().any(|r| r.s() == Some(k));
+    let val = |k: &str| match ps["properties"][k]["type"].s() {
+        Some("string") => ":\"",
+        _ => ":",
+    };
+    let key = |k: &str| J::from(k).to_string() + val(k);
+    let k = left.first().copied().filter(req);
+    let part = &x[a.min(x.len())..];
+    let mut fit = left.iter().filter(|k| q && k.as_bytes().starts_with(part));
+    let utf = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+    match (st, k) {
+        (1, Some(k)) => o.extend(key(k).bytes()),
+        (2, Some(k)) => o.extend((",".to_string() + &key(k)).bytes()),
+        (2, None) if left.is_empty() => o.extend(b"}}"),
+        (3, _) => if let (Some(k), None) = (fit.next(), fit.next()) {
+            o.extend(key(k).bytes().skip(1 + part.len()))
+        },
+        (4, _) => o.extend(val(&utf(keys[keys.len() - 1])).bytes()),
+        (5, _) => o.push(b'}'),
+        _ => {}
+    }
+    let end = st > 4 || st == 2 && k.is_none() && left.is_empty();
+    (o, end, (q && st != 3).then_some(a))
+}
+
+#[test]
+fn a_call_goes_on_with_its_next_key() {
+    let r = J::parse(br#"{"tools":[{"function":{"name":"edit","parameters":
+        {"type":"object","properties":{"path":{"type":"string"},"old":
+        {"type":"string"},"n":{}},"required":["path","old"]}}}]}"#);
+    let t = &tools(&r.unwrap())[0];
+    let f = |x: &str| {
+        let (o, e, q) = ahead(x.as_bytes(), &t.0, &t.1);
+        (String::from_utf8(o).unwrap(), e, q)
+    };
+    assert_eq!(f(""), (r#"{"name":"edit","args":{"#.into(), false, None));
+    assert_eq!(f(r#"{"name":"edit","args":{"n":1"#).0, "");
+    assert_eq!(f(r#"{"name":"edit","args":{"n":1,"#).0, r#""old":""#);
+    assert_eq!(f(r#"{"name":"edit","args":{"old":"a\"b"#), ("".into(), false, Some(30)));
+    assert_eq!(f(r#"{"name":"edit","args":{"old":"a""#).0, r#","path":""#);
+    assert_eq!(f(r#"{"name":"edit","args":{"old":"a","pa"#).0, r#"th":""#);
+    assert_eq!(f(r#"{"name":"edit","args":{"old":"a","path""#).0, r#":""#);
+    let x = r#"{"name":"edit","args":{"n":[1,{"a":"}"}],"old":"a","path":"b""#;
+    assert_eq!(f(x), ("}}".into(), true, None));
+    assert_eq!(f(&format!("{x}}}")), ("}".into(), true, None));
+    let mut i = 0;
+    assert_eq!(fits(format!("{x}}}}}").as_bytes(), &mut i, &t.1), Some(true));
+    assert_eq!(fits(br#"{"name":"edit","args":{"old":"a"}}"#, &mut 0, &t.1), None);
+    assert_eq!(fits(br#"{"name":"read","#, &mut 0, &t.1), None);
+}
+
+// the text that follows in src the text of the json string body s (no
+// closing quote): a copy, as json. at: where the copy stands in src and
+// the length of s then, while it holds; else the last 24 or 12 bytes of
+// the text are looked for, the last place first, and 8 just after where
+// a copy broke. the bytes of a run, to tell a long copy
+fn follow(src: &str, s: &[u8], at: &mut (usize, usize, usize)) -> (String, usize) {
+    let none = (String::new(), 0);
+    let Some(J::Str(u)) = J::parse(&[b"\"", s, b"\""].concat()) else {
+        // s ends in the \\ of an escape: the rest of it
+        let Some((b'\\', h)) = s.split_last() else { return none };
+        let (c, n) = follow(src, h, at);
+        return c.strip_prefix('\\').map_or(none, |c| (c.into(), n));
+    };
+    let (u, b) = (u.as_bytes(), src.as_bytes());
+    let new = u.get(at.1..).filter(|n| at.2 > 0 && b[at.0..].starts_with(n));
+    let seek = |n: usize, lo: usize, hi: usize| {
+        let t = u.len().checked_sub(n).map(|i| &u[i..])?;
+        let w = b[lo..hi.min(b.len())].windows(n);
+        w.enumerate().rev().find(|w| w.1 == t).map(|w| lo + w.0 + n)
+    };
+    let m = match new {
+        Some(n) => Some((at.0 + n.len(), at.2 + n.len())),
+        None => seek(8, at.0, at.0 + 512).filter(|_| at.0 > 0)
+            .or_else(|| seek(24, 0, b.len())).or_else(|| seek(12, 0, b.len()))
+            .map(|m| (m, 12)),
+    };
+    let Some((m, run)) = m else {
+        at.2 = 0;
+        return none;
+    };
+    *at = (m, u.len(), run);
+    if !src.is_char_boundary(m) {
+        return none;
+    }
+    let mut e = (m + 96).min(b.len());
+    while !src.is_char_boundary(e) {
+        e -= 1;
+    }
+    let t = &src[m..e];
+    let t = J::from(&t[..t.find("<|").unwrap_or(t.len())]).to_string();
+    (t[1..t.len() - 1].into(), run)
+}
+
+#[test]
+fn a_string_follows_its_source() {
+    let (src, mut at) = ("fn main() {\n    let x = \"a\";\n    go(x)\n}\n<|end|>", (0, 0, 0));
+    assert_eq!(follow(src, b"fn main() {\\n    le", &mut at).0, "t x = \\\"a\\\";\\n    go(x)\\n}\\n");
+    assert_eq!(follow(src, b"fn main() {\\n    let", &mut at), (" x = \\\"a\\\";\\n    go(x)\\n}\\n".into(), 13));
+    assert_eq!(follow(src, b"fn main() {\\n    let y", &mut at).0, "");
+    assert_eq!(follow(src, b"fn main() {\\n    let y = \\\"a\\\";\\n    go", &mut at).0, "(x)\\n}\\n");
+}
+
 // ---- copy drafts: what followed the last place of the longest of the
 // last 12 or 3 tokens before, in the prompt or the answer
 
@@ -1179,6 +1352,7 @@ impl Srv {
             (if quiet { text } else { 0 }, 0, [0; 2], J::Null);
         let mut b = [vec![], vec![], vec![], vec![]]; // thinking, text, name, tool
         let mut calls = vec![];
+        let (tl, o0, mut at) = (tools(r), o, (0, (0, 0, 0)));
         let mut cp = Cp(HashMap::new());
         (1..=p.len()).for_each(|i| _ = cp.next(&p[..i]));
         let fin = loop {
@@ -1212,12 +1386,38 @@ impl Srv {
             let fit = |x: &[u8], t: u32| {
                 fit(x, t) && (t == end || !self.tok.ctl[t as usize])
             };
+            // a tool call: the name is one of the tools', the json fits its
+            // schema, and the call ends when the json is whole
+            let call = |b: &[Vec<u8>; 4], t: u32| {
+                let (y, c) = (&self.tok.txt[t as usize], self.tok.ctl[t as usize]);
+                let named = |n: &&(String, J)| n.0.as_bytes() == &b[2][..];
+                if st == model && !tl.is_empty() {
+                    let x = [&b[2][..], y].concat();
+                    return match c {
+                        true if t == tool => tl.iter().any(|n| named(&n)),
+                        true => b[2].is_empty(),
+                        _ => tl.iter().any(|n| n.0.as_bytes().starts_with(&x)),
+                    };
+                }
+                let Some((_, s)) = tl.iter().find(named).filter(|_| st == tool) else {
+                    return true;
+                };
+                let x = [&b[3][..], if c { b"" } else { &y[..] }].concat();
+                let mut i = 0;
+                match fits(&x, &mut i, s) {
+                    Some(d) => (!c || t == end) && d == (t == end) || !c && i == x.len(),
+                    None => false,
+                }
+            };
             let mut t = sample(lg, &sp, &mut rng);
-            if js.is_some() && st == text && !fit(&b[1], t) {
+            if js.is_some() && st == text && !fit(&b[1], t) || !call(&b, t) {
                 // the likeliest token that fits
                 let mut ix: Vec<u32> = (0..lg.len() as u32).collect();
                 ix.sort_unstable_by(|a, b| lg[*b as usize].total_cmp(&lg[*a as usize]));
-                t = ix.into_iter().find(|&t| fit(&b[1], t)).unwrap_or(end);
+                let ok = |&t: &u32| {
+                    (js.is_none() || st != text || fit(&b[1], t)) && call(&b, t)
+                };
+                t = ix.into_iter().find(ok).unwrap_or(end);
             }
             n += 1;
             if t == self.tok.eos {
@@ -1288,7 +1488,43 @@ impl Srv {
                 x.extend(&self.tok.txt[t as usize]);
                 true
             });
-            self.lm.copy(d.map(|&t| (t, p)).collect());
+            let mut d: Vec<(u32, f32)> = d.map(|&t| (t, p)).collect();
+            // a tool call: the rest of a name only one tool has, then the
+            // json as far as it is known (ahead), or the copy of a string
+            // from the prompt's text (follow); 7 tokens at most
+            let enc = |s: &[u8]| self.tok.enc(&String::from_utf8_lossy(s), false);
+            let one = |n: &[u8]| {
+                let mut f = tl.iter().filter(|x| x.0.as_bytes().starts_with(n));
+                f.next().filter(|_| f.next().is_none())
+            };
+            let nm = one(&b[2]).filter(|_| !b[2].is_empty() && (st == model || st == tool));
+            if let Some((name, s)) = nm {
+                let (mut g, body) = (vec![], if st == tool { &b[3][..] } else { &[] });
+                if st == model {
+                    g = enc(&name.as_bytes()[b[2].len()..]);
+                    g.push(tool);
+                }
+                let (o, fin, q) = ahead(body, name, s);
+                g.extend(enc(&o));
+                if fin {
+                    g.push(end);
+                }
+                if let Some(a) = q.filter(|_| g.is_empty()) {
+                    if a != at.0 {
+                        at = (a, (0, 0, 0));
+                    }
+                    let (c, run) = follow(&o0, &body[a..], &mut at.1);
+                    let c = enc(c.as_bytes());
+                    let n = c.len().saturating_sub(1).min(7);
+                    let p = if run < 48 { 0.9 } else { 0.99 };
+                    if n > 0 {
+                        d = c[..n].iter().map(|&t| (t, p)).collect();
+                    }
+                } else if !g.is_empty() {
+                    d = g.into_iter().take(7).map(|t| (t, 0.99)).collect();
+                }
+            }
+            self.lm.copy(d);
             lg = self.lm.step(t);
         };
         self.lm.greedy(false);
