@@ -1110,37 +1110,6 @@ fn a_call_recalls_an_earlier_one() {
     assert_eq!(recall(&src, b"nothing like it"), ("", 0));
 }
 
-// the rest of the word that the json string body s ends in (3 bytes or
-// more after a space, a quote or an escape), as the last word of src that
-// starts with it: a name from a tool's output
-fn word<'a>(src: &'a str, s: &[u8]) -> &'a str {
-    let id = |c: &u8| c.is_ascii_alphanumeric() || *c == b'_';
-    let mut n = s.iter().rev().take_while(|c| id(c)).count();
-    if s.len() > n && s[s.len() - n - 1] == b'\\' {
-        n = n.saturating_sub(1); // the n of \n
-    }
-    let (w, b) = (&s[s.len() - n..], src.as_bytes());
-    if n < 3 {
-        return "";
-    }
-    let at = |i: usize| (i == 0 || !id(&b[i - 1])) && b[i..].starts_with(w)
-        && b.get(i + n).is_some_and(id);
-    let Some(i) = (0..b.len().saturating_sub(n)).rev().find(|&i| at(i)) else {
-        return "";
-    };
-    let e = b[i + n..].iter().take_while(|c| id(c)).count();
-    &src[i + n..i + n + e]
-}
-
-#[test]
-fn a_word_ends_as_in_the_output() {
-    let src = "| country | revenue |\n| UK | 3 |";
-    assert_eq!(word(src, b"SELECT cou"), "ntry");
-    assert_eq!(word(src, br"SELECT\nrev"), "enue");
-    assert_eq!(word(src, b"SELECT co"), "");
-    assert_eq!(word(src, b"SELECT country"), "");
-}
-
 // ---- copy drafts: what followed the last place of the longest of the
 // last 12 or 3 tokens before, in the prompt or the answer
 
@@ -1676,10 +1645,6 @@ impl Srv {
                 }
                 if c.is_empty() {
                     c = sure(r, if rn < 24 { 0.9 } else { 0.99 });
-                }
-                if c.is_empty() && q.is_some() && g.is_empty() {
-                    let w = self.tok.enc(word(&o0, body), false);
-                    c = w.into_iter().map(|t| (t, 0.5)).collect();
                 }
                 if !g.is_empty() || !c.is_empty() {
                     d = g.into_iter().map(|t| (t, 0.99)).chain(c).collect();
