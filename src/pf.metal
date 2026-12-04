@@ -288,6 +288,17 @@ kernel void end(U p [[buffer(0)]], S a [[buffer(1)]], A cs [[buffer(4)]],
                 : c < 4352 ? p[4] + c - 2048 : p[5] + c - 4352];
 }
 
+// every token's conv inputs, as end stores the last 16, to rows p[0] +
+// tk of cv (dr.rs's long drafts). p: 0 row, 1.. as end's 2..
+kernel void cvs(U p [[buffer(0)]], S a [[buffer(1)]], A cv [[buffer(2)]],
+                TG) {
+  uint tk = gp.x;
+  a += tk * STR, cv += (ulong)(p[0] + tk) * CH;
+  for (uint c = ln; c < CH; c += 32)
+    cv[c] = a[c < 1024 ? p[1] + c : c < 2048 ? p[2] + c - 1024
+              : c < 4352 ? p[3] + c - 2048 : p[4] + c - 4352];
+}
+
 // cross-pass messages: mix of the bank block and the pass output with the
 // 48 queries of the 12 core layers
 // p: 0 bank block (normalized), 1 pass output, 2 queries, 3 messages

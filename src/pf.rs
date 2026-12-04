@@ -62,10 +62,12 @@ pub struct Pf {
 }
 
 impl Pf {
-    fn new(g: &Gpu, tb: usize) -> Pf {
-        let d = format!("#define STR {STR}\n");
+    // ht: the tile type of the mat-mats (pfm.metal HT), half or float
+    fn new(g: &Gpu, tb: usize, ht: &str) -> Pf {
+        let d = format!("#define STR {STR}\n#define HT {ht}\n\
+            #define HM simdgroup_{ht}8x8\n");
         let ks = ["prep", "ctl", "post", "relb", "attn", "mid", "top", "act", "dsum",
-            "fin", "end", "msg", "sort"];
+            "fin", "end", "msg", "sort", "cvs"];
         let ty = [1, 8, 12, 13, 14, 16, 17, 18, 20, 22, 40];
         let f = |t| if t == 1 { "mm_f16".into() } else { format!("mm_{}", name(t)) };
         let np = 8 * tb + 128 * 7;
@@ -104,10 +106,10 @@ impl Model {
         while toks.len() > 16 {
             let (n, tb) = (ub.min(toks.len() - 1), ub.div_ceil(32) * 32);
             let pf = self.pf.take().filter(|p| p.tb >= tb);
-            let pf = pf.unwrap_or_else(|| Pf::new(&self.gpu, tb));
+            let pf = pf.unwrap_or_else(|| Pf::new(&self.gpu, tb, "half"));
             let mut ft = vec![0.; if tap.is_some() { 4 * N * n } else { 0 }];
             self.stage(&toks[..n]);
-            self.t += self.pass(&pf, &toks[..n], &mut ft);
+            self.t += self.pass(&pf, &toks[..n], &mut ft, None);
             if let Some(f) = &mut tap {
                 f(self, &ft);
             }
@@ -122,9 +124,27 @@ impl Model {
         toks
     }
 
+    // one pass over all of toks for dr.rs's long drafts, at f32 tiles, in
+    // pf (its own buffers): ft as prefill_tap's, and the conv inputs of
+    // token i of each slot k at row k nr + r0 + i of cv, CH floats a row.
+    // pos stays; gpu seconds
+    pub fn verify(&mut self, pf: &mut Option<Pf>, toks: &[u32], ft: &mut [f32],
+                  cv: (&Buf, usize, usize)) -> f64 {
+        self.stale(self.pos);
+        let tb = toks.len().div_ceil(32) * 32;
+        let p = pf.take().filter(|p| p.tb >= tb);
+        let p = p.unwrap_or_else(|| Pf::new(&self.gpu, tb, "float"));
+        self.stage(toks);
+        let t = self.pass(&p, toks, ft, Some(cv));
+        *pf = Some(p);
+        t
+    }
+
     // one pass over 16 <= t <= tb tokens; gpu seconds. ft, if not empty,
-    // takes the residual entering visits 5, 23, 41 and the normed output
-    fn pass(&self, pf: &Pf, toks: &[u32], ft: &mut [f32]) -> f64 {
+    // takes the residual entering visits 5, 23, 41 and the normed output;
+    // cv as verify's
+    fn pass(&self, pf: &Pf, toks: &[u32], ft: &mut [f32],
+            cv: Option<(&Buf, usize, usize)>) -> f64 {
         let (t, pos, tb) = (toks.len(), self.pos, pf.tb);
         assert!(pos + t <= self.n_ctx, "context full");
         let (tl, ind) = (slice::<u32>(&pf.tl), slice::<u32>(&pf.ind));
@@ -323,6 +343,12 @@ impl Model {
             k!(e, "fin", g1, 32, D, F, if i == 5 { PRE } else { H }, cs + 4352,
                 l.fpc, pos);
             k!(e, "end", g1, 32, pos, t, K, V, AO, D, cs);
+            if let Some((b, r0, nr)) = cv {
+                let p = [slot * nr + r0, K, V, AO, D].map(|v| v as u32);
+                go(e, "cvs".into(), [0; 3], &|e| {
+                    call(e, &pf.k["cvs"], &p, &[(&pf.a, 0), (b, 0)], g1, 32)
+                });
+            }
             if i == 17 && pass < 2 {
                 k!(e, "msg", g1, 32, BK + 2 * N, H, self.mq, MSG);
             }
