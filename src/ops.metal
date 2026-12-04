@@ -35,7 +35,7 @@ typedef const device half *SH; // the larger small matrices, f16
 // ZR: the rows of a batched pass (dr.rs) on grid z, row z. row z has its
 // activations p[23] floats after row 0's, its ids 16 after, position + z.
 // a conv input is in the ring before any row reads it (stor; post stores
-// first). low, ctl, rows and post take every row (p[32]) in one
+// first). low, ctl, rows and post take every row (p[37]) in one
 // threadgroup, so a weight is read once for all
 #ifdef ZR
 #define ZA uint z = gp.z; a += z * p[23]
@@ -45,8 +45,8 @@ typedef const device half *SH; // the larger small matrices, f16
 #define ST false
 #define TAU F(24 + z)
 #define KW (p[10] + (p[21] ? PZ(14) % p[21] : PZ(14)) * 2048)
-#define NZ p[32]
-#define NZM 8
+#define NZ p[37]
+#define NZM 13
 #else
 #define ZA
 #define ZI

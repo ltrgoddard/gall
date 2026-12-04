@@ -99,7 +99,7 @@ pub type Op<'a> =
 // (12 bits). the same image has the same ids in every process
 pub const IMG: u32 = 1 << 31;
 const IMR: usize = 8192; // image rows kept
-pub const ROWS: usize = 8; // activation rows, for dr.rs's batched verify
+pub const ROWS: usize = 13; // activation rows, for dr.rs's batched verify
 const TID: u32 = !0; // the token of id[9]
 type Cb = objc2::rc::Retained<ProtocolObject<dyn MTLCommandBuffer>>;
 type Ev = objc2::rc::Retained<ProtocolObject<dyn MTLSharedEvent>>;
@@ -539,7 +539,7 @@ impl Model {
         let (ro, io, nz) = (4 * row * self.rs(), 64 * row, toks.len());
         assert!(pos + nz <= self.n_ctx, "context full");
         let mut ops: Vec<Op> = vec![];
-        let (mut vi, mut tz) = (0, [0u32; 8]); // tz: tau of each row
+        let (mut vi, mut tz) = (0, [0u32; ROWS]); // tz: tau of each row
         let pz = if nz == 1 { &self.pipes } else {
             self.zp.get_or_init(|| KINDS.iter().chain(&["stor"]).map(|&k| {
                 (k, self.gpu.pipe(OPS, "#define ZR\n", k))
@@ -548,11 +548,11 @@ impl Model {
         // an ops.metal kernel
         macro_rules! k {
             ($n:expr, $g:expr, $th:expr, $($p:expr),*) => {{
-                let mut p = [0u32; 33];
+                let mut p = [0u32; 25 + ROWS];
                 let v = [$($p as u32),*];
                 p[..v.len()].copy_from_slice(&v);
-                (p[23], p[32]) = (self.rs() as u32, nz as u32);
-                p[24..32].copy_from_slice(&tz);
+                (p[23], p[24 + ROWS]) = (self.rs() as u32, nz as u32);
+                p[24..24 + ROWS].copy_from_slice(&tz);
                 let (pipe, mut g): (_, [usize; 3]) = (&pz[$n], $g);
                 // these take every row in one threadgroup (ops.metal ZR)
                 let one = ["low", "ctl", "rows", "post"].contains(&$n);
