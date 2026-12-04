@@ -1466,6 +1466,9 @@ impl Srv {
         let mut calls = vec![];
         let (o0, mut at) = (o, (0, (0, 0, 0)));
         let mut cp = Cp(HashMap::new());
+        // at temperature 0, the answer to this prompt the last time
+        let pl = p.len();
+        let memo = if sp.temp > 0.0 { vec![] } else { crate::memo::get(&p) };
         (1..=p.len()).for_each(|i| _ = cp.next(&p[..i]));
         let fin = loop {
             if n == max || self.fed.len() >= self.ctx {
@@ -1652,10 +1655,18 @@ impl Srv {
                     d = g.into_iter().map(|t| (t, 0.99)).chain(c).collect();
                 }
             }
+            let g = &self.fed[pl..];
+            if memo.len() > g.len() + d.len() && memo.starts_with(g) {
+                d = memo[g.len()..].iter().map(|&t| (t, 0.99)).collect();
+            }
             self.lm.copy(d);
             lg = self.lm.step(t);
         };
         self.lm.greedy(false);
+        let a = &self.fed[pl.min(self.fed.len())..];
+        if sp.temp <= 0.0 && !a.is_empty() && memo != a {
+            crate::memo::put(&p, a);
+        }
         let fin = if calls.is_empty() { fin } else { "tool_calls" };
         TC.store(fin == "tool_calls", Relaxed);
         // the turn's end and the head of the first tool message, as the

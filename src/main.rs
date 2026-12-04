@@ -15,6 +15,7 @@ mod alloc;
 mod dr;
 mod gguf;
 mod gpu;
+mod memo;
 mod model;
 mod mv;
 mod mvtest;
