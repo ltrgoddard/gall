@@ -20,7 +20,7 @@
 // <|content_text|> or NAME<|content_invoke_tool_json|>, each closed by
 // <|end_message|>. a new prompt that extends the last one is fed from
 // where they part.
-use crate::{dr::{Dr, Spec}, model::Model, tok::Tok, vis::Vis};
+use crate::{dr::{Dr, Spec, DL}, model::Model, tok::Tok, vis::Vis};
 use std::{collections::HashMap, ops::Range};
 use std::fmt::{self, Write as _};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -1065,7 +1065,7 @@ fn follow(src: &str, s: &[u8], at: &mut (usize, usize, usize)) -> (String, usize
     if !src.is_char_boundary(m) {
         return none;
     }
-    let mut e = (m + 96).min(b.len());
+    let mut e = (m + 640).min(b.len());
     while !src.is_char_boundary(e) {
         e -= 1;
     }
@@ -1586,7 +1586,7 @@ impl Srv {
             };
             let cut = js.is_some() && st == text;
             let (mut x, p) = (b[1].clone(), if m < 24 { 0.9 } else { 0.99 });
-            let d = d.iter().take(if m < 12 { 0 } else { 7 });
+            let d = d.iter().take(if m < 12 { 0 } else { DL });
             let d = d.take_while(|&&t| !cut || fit(&x, t) && {
                 x.extend(&self.tok.txt[t as usize]);
                 true
@@ -1634,7 +1634,8 @@ impl Srv {
                         at = (a, (0, 0, 0));
                     }
                     let (f, run) = follow(&o0, &body[a..], &mut at.1);
-                    c = sure(&f, if run < 48 { 0.9 } else { 0.99 });
+                    let k = (run >= 48) as usize + (run >= 256) as usize;
+                    c = sure(&f, [0.9, 0.99, 0.995][k]);
                 }
                 if c.is_empty() {
                     c = sure(r, if rn < 24 { 0.9 } else { 0.99 });
@@ -1647,10 +1648,7 @@ impl Srv {
             if memo.len() > g.len() + d.len() && memo.starts_with(g) {
                 d = memo[g.len()..].iter().map(|&t| (t, 0.99)).collect();
             }
-            // a pass verifies 7, and Dr::next takes a copy only while it is
-            // longer than what is left of the last: the rest of a longer
-            // one would go to serial steps
-            d.truncate(7);
+            d.truncate(DL);
             self.lm.copy(d);
             lg = self.lm.step(t);
         };
@@ -1833,14 +1831,16 @@ impl Lm for Ink {
     }
     // a row verified ahead answers without a pass (Dr::next)
     fn step(&mut self, t: u32) -> &[f32] {
-        let r = match &mut self.5 {
-            Some((d, s, _)) => d.next(&mut self.0, s, t),
+        self.1 = match &mut self.5 {
+            Some((d, s, _)) => {
+                let r = d.next(&mut self.0, s, t);
+                d.logits(&self.0, r)
+            }
             None => {
                 self.0.step(t);
-                0
+                self.0.logits_row(0)
             }
         };
-        self.1 = self.0.logits_row(r);
         &self.1
     }
     fn len(&self) -> usize {
