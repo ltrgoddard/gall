@@ -221,7 +221,9 @@ kernel void mid(U p [[buffer(0)]], A a [[buffer(1)]], S s [[buffer(2)]],
 }
 
 // router: the 8 best of sigmoid(logits) + bias, weights sigmoid / sum * 8
-// p: 0 logits, 1 bias, 2 weights out
+// p: 0 logits, 1 bias, 2 weights out. skim (lossy, gall check only): at
+// positions p3 <= pos < p4 the first p5 alone, the rest id 128 (none)
+// with p6 the pos of token 0
 kernel void top(U p [[buffer(0)]], A a [[buffer(1)]], S s [[buffer(2)]],
                 device uint *id [[buffer(5)]], TG) {
   if (ln) return;
@@ -235,6 +237,8 @@ kernel void top(U p [[buffer(0)]], A a [[buffer(1)]], S s [[buffer(2)]],
       if (sv[r] > sv[b]) b = r;
     id[gp.x * 8 + k] = b, z += w[k] = sv[b] - s[p[1] + b], sv[b] = -1e30;
   }
+  uint pos = p[6] + gp.x, ns = pos >= p[3] && pos < p[4] ? p[5] : 8;
+  for (uint k = ns; k < 8; k++) z -= w[k], id[gp.x * 8 + k] = 128;
   for (uint k = 0; k < 8; k++) a[p[2] + k] = w[k] / (z + 1e-20) * 8;
 }
 
@@ -299,5 +303,56 @@ kernel void msg(U p [[buffer(0)]], A a [[buffer(1)]], S s [[buffer(2)]],
     SUM(y, v[e] * o * q[e])
     x = 1 / (1 + exp((y - x) / 48));
     EL a[p[3] + j * N + e] = x * b[e] + (1 - x) * v[e] * o;
+  }
+}
+
+// the (token, k) pairs of t tokens sorted by expert, on the gpu: pair j
+// goes to place id[8(tb + 1) + j] of pe, col[place] = token | k << 16.
+// an expert of more than dt pairs is padded to 8 (col tb) with mat-mat
+// tiles (expert, place, <= 32 columns) from tl[3 nd]; one of dt or fewer
+// has a dot tile (expert, place, pairs) from tl[3 p5]. ind: the grids
+// of the mm tiles, the dots of gate_up and of down, and act
+// p: 0 tokens, 1 tb, 2 nd, 3 dt, 4 dot rows of gate_up, 5 dot tiles,
+// 6 dot rows of down, 7 a zero place (for the pairs of expert 128: none)
+kernel void sort(U p [[buffer(0)]], device uint *id [[buffer(5)]],
+                 device uint *col [[buffer(7)]], device uint *tl [[buffer(9)]],
+                 device uint *ind [[buffer(10)]],
+                 uint ti [[thread_index_in_threadgroup]]) {
+  threadgroup atomic_uint n[128];
+  threadgroup uint b[128];
+  uint np = 8 * p[0], r[4], x[4];
+  if (ti < 128) atomic_store_explicit(&n[ti], 0, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint i = 0, j = ti; i < 4 && j < np; i++, j += 1024)
+    if ((x[i] = id[j]) < 128)
+      r[i] = atomic_fetch_add_explicit(&n[x[i]], 1, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (ti == 0) {
+    uint q = 0, ne = 0, nk = 0;
+    for (uint e = 0; e < 128; e++) {
+      uint c = atomic_load_explicit(&n[e], memory_order_relaxed),
+           m = c > p[3] ? (c + 7) / 8 * 8 : c;
+      b[e] = q;
+      for (uint i = c; i < m; i++) col[q + i] = p[1];
+      if (c && c <= p[3])
+        tl[3 * (p[5] + nk)] = e, tl[3 * (p[5] + nk) + 1] = q,
+                         tl[3 * (p[5] + nk++) + 2] = c;
+      for (uint c0 = 0; c0 < m && c > p[3]; c0 += 32, ne++)
+        tl[3 * (p[2] + ne)] = e, tl[3 * (p[2] + ne) + 1] = q + c0,
+                         tl[3 * (p[2] + ne) + 2] = min(32u, m - c0);
+      q += m;
+    }
+    uint g[12] = {36, ne, 1, N / 4 / p[4], nk, 1, N / 4 / p[6], nk, 1, 36,
+                  q, 1};
+    for (uint i = 0; i < 12; i++) ind[i] = g[i];
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint i = 0, j = ti; i < 4 && j < np; i++, j += 1024) {
+    if (x[i] == 128) {
+      id[8 * (p[1] + 1) + j] = p[7];
+      continue;
+    }
+    uint c = b[x[i]] + r[i];
+    col[c] = j / 8 | j % 8 << 16, id[8 * (p[1] + 1) + j] = c;
   }
 }

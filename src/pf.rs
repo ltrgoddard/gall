@@ -52,9 +52,11 @@ pub struct Pf {
     id: Buf,  // 8 expert ids per token, then the pair of each
     col: Buf, // token | k << 16 of each pair
     tl: Buf,  // tiles of the mat-mats: (expert, first column, columns)
+    ind: Buf, // grids of the expert dispatches, from sort
     rt: Buf,  // relative bias by token, q head, distance
     k: HashMap<&'static str, Pipe>,
     mm: HashMap<u32, Pipe>,
+    dt: HashMap<u32, Pipe>, // dots, for the experts of few rows
     // PROF=1: by kind, gpu seconds, weight bytes, tile and real macs
     pt: std::cell::RefCell<std::collections::BTreeMap<String, [f64; 4]>>,
 }
@@ -63,7 +65,7 @@ impl Pf {
     fn new(g: &Gpu, tb: usize) -> Pf {
         let d = format!("#define STR {STR}\n");
         let ks = ["prep", "ctl", "post", "relb", "attn", "mid", "top", "act", "dsum",
-            "fin", "end", "msg"];
+            "fin", "end", "msg", "sort"];
         let ty = [1, 8, 12, 13, 14, 16, 17, 18, 20, 22, 40];
         let f = |t| if t == 1 { "mm_f16".into() } else { format!("mm_{}", name(t)) };
         let np = 8 * tb + 128 * 7;
@@ -71,13 +73,15 @@ impl Pf {
             tb,
             np,
             a: g.buf(4 * (tb + 1) * STR),
-            pe: g.buf(4 * np * (2 * N + 1152)),
+            pe: g.buf(4 * (np * (2 * N + 1152) + N)), // and a zero place
             id: g.buf(4 * (16 * tb + 8)),
             col: g.buf(4 * np),
-            tl: g.buf(12 * (tb / 32 + np / 8)),
+            tl: g.buf(12 * (tb / 32 + np / 8 + 128 + tb / 4 + 1)),
+            ind: g.buf(48),
             rt: g.buf(4 * tb * 24 * 1024),
             k: ks.map(|k| (k, g.pipe(OPS, &d, k))).into(),
             mm: ty.map(|t| (t, g.pipe(MM, &d, &f(t)))).into(),
+            dt: ty.map(|t| (t, g.pipe(MM, &d, &f(t).replace("mm", "dt")))).into(),
             pt: Default::default(),
         }
     }
@@ -123,15 +127,30 @@ impl Model {
     fn pass(&self, pf: &Pf, toks: &[u32], ft: &mut [f32]) -> f64 {
         let (t, pos, tb) = (toks.len(), self.pos, pf.tb);
         assert!(pos + t <= self.n_ctx, "context full");
-        let (col, tl) = (slice::<u32>(&pf.col), slice::<u32>(&pf.tl));
-        // tiles of the dense mat-mats: all tokens, to a multiple of 8
-        let nd = t.div_ceil(32);
+        let (tl, ind) = (slice::<u32>(&pf.tl), slice::<u32>(&pf.ind));
+        // tiles of the dense mat-mats: all tokens, to a multiple of 8; the
+        // dot tiles after room for those of the experts
+        let (nd, db) = (t.div_ceil(32), t.div_ceil(32) + pf.np / 8);
+        // DT=n: experts of n rows or fewer by dots; SD=n: the small matrices
+        // by dots up to n tokens; SKIM=lo,hi,k (lossy): rows lo..hi take k
+        // experts. all off by default (IDEAS.md)
+        let env = |k: &str, d: &str| -> Vec<usize> {
+            let v = std::env::var(k).unwrap_or(d.into());
+            v.split(',').map(|x| x.parse().unwrap()).collect()
+        };
+        let (dt, sd, sk) = (env("DT", "0")[0], env("SD", "0")[0], env("SKIM", "0,0,8"));
+        // dense dot tiles of 4 tokens, from ds
+        let ds = db + 128;
+        for i in 0..t.div_ceil(4) {
+            let d = [0, 4 * i, (t - 4 * i).min(4)].map(|v| v as u32);
+            tl[3 * (ds + i)..][..3].copy_from_slice(&d);
+        }
         for i in 0..nd {
             let n = (t.div_ceil(8) * 8 - 32 * i).min(32);
             tl[3 * i..3 * i + 3].copy_from_slice(&[0, 32 * i as u32, n as u32]);
         }
-        let bufs =
-            [&pf.a, &self.s, &self.kv, &self.cs, &pf.id, &pf.pe, &pf.col, &pf.rt];
+        let bufs = [&pf.a, &self.s, &self.kv, &self.cs, &pf.id, &pf.pe, &pf.col,
+            &pf.rt, &pf.tl, &pf.ind];
         // PROF: each dispatch in a command buffer of its own
         let go = |e: &Enc, k: String, w: [usize; 3], f: &dyn Fn(&Enc)| {
             if !prof() {
@@ -152,17 +171,20 @@ impl Model {
                     &|e| call(e, &pf.k[$n], &p, &bufs.map(|b| (b, 0)), $g, $th))
             }};
         }
-        // y = W x over the tiles tl[t0..][..nt]; o = [ls, xo, xs, yo, ys]
+        // y = W x over the tiles tl[t0..][..nt], those of sort past nd;
+        // o = [ls, xo, xs, yo, ys]
         #[allow(clippy::too_many_arguments)]
         let mm = |e: &Enc, ty: u32, w: B, x: &Buf, y: &Buf, (t0, nt): (usize, usize),
                   o: [usize; 5], ni: usize, no: usize| {
             let rb = if ty == 1 { 2 * ni } else { ni / blk(ty).0 * blk(ty).1 };
             let p = [ni, no, rb, o[0], o[1], o[2], o[3], o[4]].map(|v| v as u32);
             let b = [w, (x, 0), (y, 0), (&pf.col, 0), (&pf.tl, 12 * t0)];
-            let (g, xp) = ([no.div_ceil(64), nt, 1], t0 >= nd);
+            let xp = t0 >= nd;
+            let g = [no.div_ceil(64), if xp { ind[1] as usize } else { nt }, 1];
             // PROF: bytes of the distinct slabs, tile and real macs
             let mut wk = [0; 3];
             if prof() {
+                let nt = g[1];
                 let tl = &slice::<u32>(&pf.tl)[3 * t0..][..3 * nt];
                 let (col, tl) = (slice::<u32>(&pf.col), tl.chunks(3));
                 let tb = tb as u32;
@@ -176,7 +198,10 @@ impl Model {
             }
             let f = if ty == 1 { "f16" } else { name(ty) };
             let k = [["", "x "][xp as usize], f].concat();
-            go(e, k, wk, &|e| call(e, &pf.mm[&ty], &p, &b, g, 128))
+            go(e, k, wk, &|e| match xp {
+                true => calli(e, &pf.mm[&ty], &p, &b, (&pf.ind, 0), 128),
+                _ => call(e, &pf.mm[&ty], &p, &b, g, 128),
+            })
         };
         let dense = |e: &Enc, w: &Tensor, x: usize, y: usize, ni, no| {
             let o = [0, x, STR, y, STR];
@@ -184,8 +209,16 @@ impl Model {
         };
         // a small f16 matrix at sh[w..]
         let small = |e: &Enc, w: usize, x: usize, y: usize, ni, no| {
-            let o = [0, x, STR, y, STR];
-            mm(e, 1, (&self.sh, 2 * w), &pf.a, &pf.a, (0, nd), o, ni, no)
+            let (o, w) = ([0, x, STR, y, STR], (&self.sh, 2 * w));
+            if t > sd {
+                return mm(e, 1, w, &pf.a, &pf.a, (0, nd), o, ni, no);
+            }
+            let p = [ni, no, 2 * ni, 0, x, STR, y, STR].map(|v| v as u32);
+            let b = [w, (&pf.a, 0), (&pf.a, 0), (&pf.col, 0), (&pf.tl, 12 * ds)];
+            let g = [no / 8, t.div_ceil(4), 1];
+            go(e, "d f16".into(), [no * ni * 2, no * ni * t, no * ni * t], &|e| {
+                call(e, &pf.dt[&1], &p, &b, g, 128)
+            })
         };
         // controls c0.. of the nx inputs in VT of a looped layer, to x
         let ctl = |e: &Enc, w: u32, c0: usize, nx: usize, msg: usize, x: usize,
@@ -253,17 +286,38 @@ impl Model {
                 ctl(e, l.ctl, 3, 1, msg, XF, [l.fnw, 0, 0]);
             }
             small(e, l.gi as usize, XF, RT, N, 128);
-            k!(e, "top", g1, 32, RT, l.pb, WT);
+            k!(e, "top", g1, 32, RT, l.pb, WT, sk[0], sk[1], sk[2], pos);
+            k!(e, "sort", [1, 1, 1], 1024, t, tb, nd, dt, rows(l.gu.ty), db,
+                rows(l.dn.ty), pf.np);
         };
-        // the rest: np pairs in the tiles tl[nd..][..ne]
+        // dots over the dot tiles, grid i of ind; as mm
+        let dots = |e: &Enc, ty: u32, w: B, x: &Buf, i: usize, o: [usize; 5],
+                    ni: usize, no: usize| {
+            let rb = ni / blk(ty).0 * blk(ty).1;
+            let p = [ni, no, rb, o[0], o[1], o[2], o[3], o[4]].map(|v| v as u32);
+            let b = [w, (x, 0), (&pf.pe, 0), (&pf.col, 0), (&pf.tl, 12 * db)];
+            let nk = ind[3 * i + 1] as usize;
+            let c: usize = (0..nk).map(|k| tl[3 * (db + k) + 2] as usize).sum();
+            let wk = [nk * no * rb, c * no * ni, c * no * ni];
+            go(e, ["d ", name(ty)].concat(), wk, &|e| {
+                calli(e, &pf.dt[&ty], &p, &b, (&pf.ind, 12 * i), 128)
+            })
+        };
+        // the rest: np pairs in the tiles tl[nd..][..ne], dots after
         let (gu, hh, dn) = (0, pf.np * N, pf.np * (N + 1152));
-        let tail = |e: &Enc, v: usize, np: usize, ne: usize| {
+        let tail = |e: &Enc, v: usize| {
             let ((i, slot, pass), l) = (vs[v], &self.l[vs[v].0]);
             let (w, o) = (self.gpu.w(l.gu), [1, XF, STR, gu, N]);
-            mm(e, l.gu.ty, w, &pf.a, &pf.pe, (nd, ne), o, N, N);
-            k!(e, "act", [36, np, 1], 32, gu, hh, WT, l.us, l.ds);
+            mm(e, l.gu.ty, w, &pf.a, &pf.pe, (nd, 0), o, N, N);
+            dots(e, l.gu.ty, w, &pf.a, 1, o, N, N);
+            let p = [gu, hh, WT, l.us as usize, l.ds as usize].map(|v| v as u32);
+            go(e, "act".into(), [0; 3], &|e| {
+                let b = bufs.map(|b| (b, 0));
+                calli(e, &pf.k["act"], &p, &b, (&pf.ind, 36), 32)
+            });
             let (w, o) = (self.gpu.w(l.dn), [0, hh, 1152, dn, N]);
-            mm(e, l.dn.ty, w, &pf.pe, &pf.pe, (nd, ne), o, 1152, N);
+            mm(e, l.dn.ty, w, &pf.pe, &pf.pe, (nd, 0), o, 1152, N);
+            dots(e, l.dn.ty, w, &pf.pe, 2, o, 1152, N);
             k!(e, "dsum", g1, 32, dn, D, 8 * (tb + 1));
             let cs = slot * CS;
             k!(e, "fin", g1, 32, D, F, if i == 5 { PRE } else { H }, cs + 4352,
@@ -276,9 +330,11 @@ impl Model {
         let em = |e: &Enc, x, y| go(e, "embd".into(), [0; 3], &|e| {
             self.embd(e, x, y)
         });
-        let (mut np, mut ne, mut gpu, mut oc) = (0, 0, 0., [0; 4]);
-        for v in 0..=vs.len() {
-            gpu += self.gpu.run(|e| {
+        // one command buffer, or one up to each visit the drafter taps
+        let (mut gpu, mut oc, mut v0) = (0., [0; 3], 0);
+        let cut: &[usize] = if ft.is_empty() { &[48] } else { &[5, 23, 41, 48] };
+        for (i, &v1) in cut.iter().enumerate() {
+            gpu += self.gpu.run(|e| for v in v0..=v1 {
                 if v == 0 {
                     for (i, &x) in toks.iter().enumerate() {
                         em(e, x, (&pf.a, 4 * (i * STR + H)));
@@ -292,61 +348,89 @@ impl Model {
                         }
                     }
                 } else {
-                    tail(e, v - 1, np, ne);
+                    tail(e, v - 1);
                 }
                 if v < vs.len() {
                     head(e, v);
+                    // PROF: each dispatch has run, so the sort is there
+                    if prof() {
+                        let k = (0..ind[4] as usize).map(|k| tl[3 * (db + k) + 2]);
+                        oc = [oc[0] + 32 * ind[1], oc[1] + ind[10], oc[2] + k.sum::<u32>()];
+                    }
                 } else if !ft.is_empty() {
                     k!(e, "prep", g1, 32, H, BK, nbs[v - 1].1, 1, self.oq, X, 1, 0, 0,
                         0, self.on, 0, 0, VT);
                 }
             });
-            let i = [5, 23, 41, 48].iter().position(|&x| x == v);
-            if let Some(i) = i.filter(|_| !ft.is_empty()) {
+            v0 = v1 + 1;
+            if !ft.is_empty() {
                 let o = if i == 3 { X } else { H };
                 for (k, f) in ft.chunks_mut(4 * N).enumerate() {
                     let a = &slice::<f32>(&pf.a)[k * STR + o..][..N];
                     f[i * N..][..N].copy_from_slice(a);
                 }
             }
-            // sort the (token, k) pairs by expert; an expert is padded to 8
-            let id = slice::<u32>(&pf.id);
-            let mut by = vec![vec![]; 128];
-            for (j, &x) in id[..8 * t].iter().enumerate() {
-                by[x as usize].push(j);
-            }
-            (np, ne) = (0, 0);
-            for (x, c) in by.iter().enumerate().filter(|c| !c.1.is_empty()) {
-                let n = c.len().div_ceil(8) * 8;
-                col[np..np + n].fill(tb as u32);
-                for (i, &j) in c.iter().enumerate() {
-                    col[np + i] = (j / 8 | j % 8 << 16) as u32;
-                    id[8 * (tb + 1) + j] = (np + i) as u32;
-                }
-                for c0 in (0..n).step_by(32) {
-                    let d = [x, np + c0, (n - c0).min(32)].map(|v| v as u32);
-                    tl[3 * (nd + ne)..][..3].copy_from_slice(&d);
-                    ne += 1;
-                }
-                np += n;
-            }
-            if v < vs.len() {
-                let nx = by.iter().filter(|c| !c.is_empty()).count();
-                oc = [oc[0] + nx, oc[1] + np, oc[2] + 32 * ne, oc[3] + 1];
-            }
         }
         if prof() {
-            let [x, p, q, n] = oc.map(|v| v as f64);
-            let r = 8. * t as f64 * n;
-            eprintln!("{t} rows: {:.1} experts a visit, {:.1} rows an expert, \
-                {:.2} of 8-wide, {:.2} of 32-wide", x / n, r / x, r / p, r / q);
+            let [q, p, k] = oc.map(|v| v as f64 / 48.);
+            eprintln!("{t} rows, a visit: {p:.0} places, {q:.0} in tiles, \
+                {k:.1} by dots");
         }
         gpu
     }
 }
 
+// rows of a dot threadgroup's simdgroup (mv.metal)
+fn rows(ty: u32) -> usize {
+    match ty {
+        8 => 4,
+        16 | 17 | 18 | 22 => 8,
+        _ => 2,
+    }
+}
+
 fn prof() -> bool {
     std::env::var("PROF").is_ok()
+}
+
+// gall tails MODEL TOKENS [--draft FILE] [-p 3000] [-r 3] [--n 1,2,..]:
+// median ms to feed n tokens after a held prefix of p, the last stepped
+pub fn tails(a: &[String]) {
+    let opt = |k: &str| a.iter().position(|x| x == k).map(|i| &*a[i + 1]);
+    let v = |s: &str| s.split(',').map(|x| x.parse().unwrap()).collect();
+    let toks = crate::ids(&a[1]);
+    let p: usize = opt("-p").map_or(3000, |x| x.parse().unwrap());
+    let r: usize = opt("-r").map_or(3, |x| x.parse().unwrap());
+    let ns: Vec<usize> = v(opt("--n").unwrap_or("1,2,4,8,16,32,64,128,256,512"));
+    let mut m = Model::open(&a[0], p + 1024);
+    m.reset();
+    let d = opt("--draft").map(|f| crate::dr::Dr::open(&mut m, f, p + 1024));
+    let feed = |m: &mut Model, t: &[u32]| match &d {
+        Some(d) => {
+            let (l, h) = t.split_last().unwrap();
+            if !h.is_empty() {
+                d.feed(m, h);
+            }
+            d.step(m, *l)
+        }
+        None => m.feed(t),
+    };
+    feed(&mut m, &toks[..p]);
+    m.save();
+    let (mut ms, mut nx) = (vec![vec![]; ns.len()], vec![0; ns.len()]);
+    for _ in 0..r {
+        for (i, &n) in ns.iter().enumerate() {
+            assert!(m.truncate(p));
+            let t0 = std::time::Instant::now();
+            nx[i] = feed(&mut m, &toks[p..p + n]);
+            ms[i].push(1e3 * t0.elapsed().as_secs_f64());
+        }
+    }
+    for ((n, mut t), x) in ns.into_iter().zip(ms).zip(nx) {
+        t.sort_by(f64::total_cmp);
+        let t = t[t.len() / 2];
+        println!("{n:4} {t:8.1} ms {:6.1} a row, next {x}", t / n as f64);
+    }
 }
 
 // time the mat-mat on random bytes: no model

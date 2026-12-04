@@ -97,6 +97,7 @@ fn main() {
         "dr" => return dr::main(&a[2..]),
         "run" if a.iter().any(|x| x == "--draft") => return dr::run(&a[2..]),
         "mmb" => return model::pf::bench(),
+        "tails" => return model::pf::tails(&a[2..]),
         "tok" => return tok::main(&a[2..]),
         "mvtest" => return mvtest::main(),
         "vis" => return vis::main(&a[2..]),

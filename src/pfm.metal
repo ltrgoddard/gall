@@ -79,6 +79,49 @@ UNIT(f16) {
     return DOT8(a[0], a[1]);
 }
 
+// dots for the experts of few rows: tile tg.y is (expert, first column,
+// columns), rows as the mat-vecs of mv.metal take them, in float; the
+// columns after the first read the rows again from the cache
+#define DT(F, R, ACC, PRE, TAIL) \
+kernel void dt_##F(constant PM &q, W w [[buffer(1)]], X xb [[buffer(2)]], \
+        device float *yb [[buffer(3)]], device const uint *col [[buffer(4)]], \
+        device const uint *tl [[buffer(5)]], \
+        uint3 tg [[threadgroup_position_in_grid]], \
+        ushort l [[thread_index_in_simdgroup]], \
+        ushort sg [[simdgroup_index_in_threadgroup]], \
+        ushort nsg [[simdgroups_per_threadgroup]]) { \
+    P p = {q.n_in, q.n_out, q.rb, 0}; \
+    HEAD(R); \
+    PRE \
+    for (uint c = tl[3*tg.y + 1], e = c + tl[3*tg.y + 2]; c < e; c++) { \
+        X x = xb + q.xo + (ulong)(q.ls ? col[c] & 0xffff : c)*q.xs; \
+        device float *y = yb + q.yo + (ulong)c*q.ys; \
+        ACC(F, R, w + ((ulong)tl[3*tg.y]*p.n_out + r0)*p.rb, x) \
+        TAIL(R); \
+        for (uint i = 0; i < R; i++) s[i] = 0; \
+    } \
+}
+#define u_iq2_xxs(b, e, xa, xb) t_iq2_xxs(b, e, xa, xb, tgg)
+#define u_iq2_xs(b, e, xa, xb) t_iq2_xs(b, e, xa, xb, tgg)
+#define u_iq2_s(b, e, xa, xb) t_iq2_s(b, e, xa, xb, tgg)
+#define u_iq3_xxs(b, e, xa, xb) t_iq3_xxs(b, e, xa, xb, tgg)
+DT(q8_0, 4, ACC, , TAIL)
+DT(q4_k, 2, ACC, , TAIL)
+DT(q5_k, 2, ACCW, , TAIL)
+DT(q6_k, 2, ACC, , TAIL)
+DT(iq2_xxs, 8, ACC, TGG(iq2xxs_grid, 256, ulong), TAIL)
+DT(iq2_xs, 8, ACC2, TGG(iq2xs_grid, 512, ulong), TAIL2)
+DT(iq2_s, 8, ACC2, TGG(iq2s_grid, 1024, ulong), TAIL2)
+DT(iq3_xxs, 8, ACC, TGG(iq3xxs_grid, 256, uint), TAIL)
+#undef u_iq2_xxs
+#undef u_iq2_xs
+#undef u_iq2_s
+#undef u_iq3_xxs
+DT(iq4_nl, 2, ACC16, T4, TAIL)
+DT(nvfp4, 2, ACC8, , TAIL)
+
+
+DT(f16, 2, ACC, , TAIL)
 MM(f16)
 MM(q8_0)
 MM(q4_k)
