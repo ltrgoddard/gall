@@ -91,6 +91,12 @@ so rounds (a serial step or a pass) are firm and times are not.
 - Same task again, with the answers of one live run of the db task kept:
   3.25 tokens a round against 2.85 (2,200 and 2,087 tokens). Turn 1 had
   an exact hit: 104 tokens in 15 rounds against 51.
+- Reworded questions (the db task live, three of four questions
+  reworded, with and without the answers of the runs above kept): the
+  same 975 tokens in 305 rounds against 419 (3.20 tokens a round against
+  2.33). Rows kept were 670 of 870 against 556 of 690. Decode took 41.4
+  ms a token against 39.2, with serial steps of 56.6 ms against 50.1 ms
+  under the load of that hour (0.73 and 0.78 of a step).
 - An equal prompt can hold a stale answer. The kept answer came from a
   run with other rounding, so the turn-2 draft broke at token 8. The
   controller then stepped 25 tokens serially: 59 tokens in 32 rounds
