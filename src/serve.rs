@@ -1654,6 +1654,10 @@ impl Srv {
             if memo.len() > g.len() + d.len() && memo.starts_with(g) {
                 d = memo[g.len()..].iter().map(|&t| (t, 0.99)).collect();
             }
+            // a pass verifies 7, and Dr::next takes a copy only while it is
+            // longer than what is left of the last: the rest of a longer
+            // one would go to serial steps
+            d.truncate(7);
             self.lm.copy(d);
             lg = self.lm.step(t);
         };
