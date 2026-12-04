@@ -1190,9 +1190,28 @@ struct Srv {
     auth: Option<String>, // "bearer KEY", lowercase as request() reads it
     sp: Sp,
     t: [u32; 5], // model, thinking, text, tool json, end
+    next: Vec<u32>, // the start of the next request, to feed while idle
 }
 
 impl Srv {
+    // after tool_calls, while the client runs the tool: feed what the next
+    // request almost surely starts with; a guess that misses is truncated
+    fn early(&mut self) {
+        let t = std::mem::take(&mut self.next);
+        let n = self.fed.len() + t.len();
+        if t.is_empty() || !self.lm.loaded() || self.lm.len() != self.fed.len()
+            || n >= self.ctx {
+            return;
+        }
+        let t0 = Instant::now();
+        // the checkpoint stays at the end of the last prompt
+        self.lm.pin(true);
+        self.lm.feed(&t);
+        self.lm.pin(false);
+        self.fed.extend(t);
+        eprintln!("gall: {n} fed ahead in {:.2} s", t0.elapsed().as_secs_f64());
+    }
+
     // ant: r is an anthropic messages request, and so is the answer
     fn chat(&mut self, r: &J, w: &mut TcpStream, ant: bool)
             -> io::Result<()> {
@@ -1545,6 +1564,13 @@ impl Srv {
         self.lm.greedy(false);
         let fin = if calls.is_empty() { fin } else { "tool_calls" };
         TC.store(fin == "tool_calls", Relaxed);
+        // the turn's end and the head of the first tool message, as the
+        // template writes them
+        if let Some(c) = calls.first() {
+            let f = format!("<|content_model_end_sampling|><|message_tool|>{}\
+                <|content_text|>", c["function"]["name"].s().unwrap_or(""));
+            self.next = self.tok.enc(&f, true);
+        }
 
         let (dp, dg) = (t1 - t0, t1.elapsed());
         let (np, ms) = (p.len() - k, |d: Duration| d.as_secs_f64() * 1e3);
@@ -1920,6 +1946,7 @@ pub fn main(a: &[String]) {
         lm,
         tok,
         fed: vec![],
+        next: vec![],
         ctx,
         effort: opt("--effort", "none").into(),
         name: opt("--alias", "inkling-2-mini"),
@@ -1946,6 +1973,7 @@ pub fn main(a: &[String]) {
     });
     loop {
         UP.store(s.lm.loaded(), Relaxed);
+        s.early();
         // a client back from its tool: hold for 4 x the median of the last 5
         // idle gaps after tool_calls, 30 s at most (and with none yet)
         let mut g = gaps[gaps.len().saturating_sub(5)..].to_vec();
