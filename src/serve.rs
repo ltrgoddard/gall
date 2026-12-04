@@ -618,6 +618,10 @@ fn anth(a: &J) -> J {
     for k in ["max_tokens", "temperature", "top_p", "top_k", "stream"] {
         kv.push((k.into(), a[k].clone()));
     }
+    // tool_choice any: a call; tool: that one (chat() reads its name)
+    let tc = &a["tool_choice"];
+    let any = tc["type"].s() == Some("any");
+    kv.push(("tool_choice".into(), if any { "required".into() } else { tc.clone() }));
     o
 }
 
@@ -1212,7 +1216,15 @@ impl Srv {
         }
         // effort none: the answer opens as text, so there is no thinking
         let quiet = o.contains("Thinking effort level: 0<|");
-        if quiet {
+        // tool_choice "required", or a tool by name: the answer opens as a
+        // call, of that tool, with no thinking and no text before it
+        let (mut fns, tc) = (tools(r), &r["tool_choice"]);
+        let pick = tc["function"]["name"].s().or(tc["name"].s());
+        fns.retain(|t| pick.is_none_or(|p| t.0 == p));
+        let must = !fns.is_empty() && (pick.is_some() || tc.s() == Some("required"));
+        if must {
+            o += "<|message_model|>";
+        } else if quiet {
             o += "<|message_model|><|content_text|>";
         }
         // the rows of each image, as token ids, go in at its place. two
@@ -1349,10 +1361,10 @@ impl Srv {
 
         let [model, think, text, tool, end] = self.t;
         let (mut st, mut n, mut sent, mut sq) =
-            (if quiet { text } else { 0 }, 0, [0; 2], J::Null);
+            (if must { model } else if quiet { text } else { 0 }, 0, [0; 2], J::Null);
         let mut b = [vec![], vec![], vec![], vec![]]; // thinking, text, name, tool
         let mut calls = vec![];
-        let (tl, o0, mut at) = (tools(r), o, (0, (0, 0, 0)));
+        let (o0, mut at) = (o, (0, (0, 0, 0)));
         let mut cp = Cp(HashMap::new());
         (1..=p.len()).for_each(|i| _ = cp.next(&p[..i]));
         let fin = loop {
@@ -1391,15 +1403,15 @@ impl Srv {
             let call = |b: &[Vec<u8>; 4], t: u32| {
                 let (y, c) = (&self.tok.txt[t as usize], self.tok.ctl[t as usize]);
                 let named = |n: &&(String, J)| n.0.as_bytes() == &b[2][..];
-                if st == model && !tl.is_empty() {
+                if st == model && !fns.is_empty() {
                     let x = [&b[2][..], y].concat();
                     return match c {
-                        true if t == tool => tl.iter().any(|n| named(&n)),
-                        true => b[2].is_empty(),
-                        _ => tl.iter().any(|n| n.0.as_bytes().starts_with(&x)),
+                        true if t == tool => fns.iter().any(|n| named(&n)),
+                        true => b[2].is_empty() && !(must && calls.is_empty()),
+                        _ => fns.iter().any(|n| n.0.as_bytes().starts_with(&x)),
                     };
                 }
-                let Some((_, s)) = tl.iter().find(named).filter(|_| st == tool) else {
+                let Some((_, s)) = fns.iter().find(named).filter(|_| st == tool) else {
                     return true;
                 };
                 let x = [&b[3][..], if c { b"" } else { &y[..] }].concat();
@@ -1494,10 +1506,13 @@ impl Srv {
             // from the prompt's text (follow); 7 tokens at most
             let enc = |s: &[u8]| self.tok.enc(&String::from_utf8_lossy(s), false);
             let one = |n: &[u8]| {
-                let mut f = tl.iter().filter(|x| x.0.as_bytes().starts_with(n));
+                let mut f = fns.iter().filter(|x| x.0.as_bytes().starts_with(n));
                 f.next().filter(|_| f.next().is_none())
             };
-            let nm = one(&b[2]).filter(|_| !b[2].is_empty() && (st == model || st == tool));
+            let open = must && calls.is_empty() && st == model;
+            let nm = one(&b[2]).filter(|_| {
+                (open || !b[2].is_empty()) && (st == model || st == tool)
+            });
             if let Some((name, s)) = nm {
                 let (mut g, body) = (vec![], if st == tool { &b[3][..] } else { &[] });
                 if st == model {
