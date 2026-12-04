@@ -1077,6 +1077,39 @@ fn a_string_follows_its_source() {
     assert_eq!(follow(src, b"fn main() {\\n    let y = \\\"a\\\";\\n    go", &mut at).0, "(x)\\n}\\n");
 }
 
+// what followed the call x (NAME<|content_invoke_tool_json|>{..) in src, at
+// the last place of its last 24 or else 12 bytes, to the end of that
+// message: the rest of an earlier call. and the bytes matched
+fn recall<'a>(src: &'a str, x: &[u8]) -> (&'a str, usize) {
+    let b = src.as_bytes();
+    for n in [24, 12].into_iter().filter(|&n| n <= x.len()) {
+        let t = &x[x.len() - n..];
+        let Some(m) = b.windows(n).rposition(|w| w == t).map(|i| i + n) else {
+            continue;
+        };
+        let mut e = (m + 256).min(b.len());
+        while !src.is_char_boundary(e) {
+            e -= 1;
+        }
+        let r = &src[m..e];
+        let r = match r.find("<|") {
+            Some(i) if r[i..].starts_with(END) => &r[..i + END.len()],
+            Some(i) => &r[..i],
+            None => r,
+        };
+        return (r, n);
+    }
+    ("", 0)
+}
+
+#[test]
+fn a_call_recalls_an_earlier_one() {
+    let x = r#"sh<|content_invoke_tool_json|>{"name":"sh","args":{"c":""#;
+    let src = format!(r#"<|message_model|>{x}ls -l"}}}}<|end_message|>.."#);
+    assert_eq!(recall(&src, x.as_bytes()), (r#"ls -l"}}<|end_message|>"#, 24));
+    assert_eq!(recall(&src, b"nothing like it"), ("", 0));
+}
+
 // ---- copy drafts: what followed the last place of the longest of the
 // last 12 or 3 tokens before, in the prompt or the answer
 
@@ -1521,9 +1554,15 @@ impl Srv {
             });
             let mut d: Vec<(u32, f32)> = d.map(|&t| (t, p)).collect();
             // a tool call: the rest of a name only one tool has, then the
-            // json as far as it is known (ahead), or the copy of a string
-            // from the prompt's text (follow); 7 tokens at most
+            // json as far as it is known (ahead), then the rest of an
+            // earlier call (recall), or the copy of a string from the
+            // prompt's text (follow)
             let enc = |s: &[u8]| self.tok.enc(&String::from_utf8_lossy(s), false);
+            let sure = |c: &str, p: f32| {
+                let c = self.tok.enc(c, true);
+                let n = c.len() - (c.last().is_some_and(|&t| t != end) as usize);
+                c[..n].iter().map(|&t| (t, p)).collect::<Vec<_>>()
+            };
             let one = |n: &[u8]| {
                 let mut f = fns.iter().filter(|x| x.0.as_bytes().starts_with(n));
                 f.next().filter(|_| f.next().is_none())
@@ -1543,19 +1582,22 @@ impl Srv {
                 if fin {
                     g.push(end);
                 }
-                if let Some(a) = q.filter(|_| g.is_empty()) {
+                let x = [name.as_bytes(), b"<|content_invoke_tool_json|>", body,
+                    &o].concat();
+                let (r, rn) = if fin { ("", 0) } else { recall(&o0, &x) };
+                let mut c = vec![];
+                if let Some(a) = q.filter(|_| g.is_empty() && rn < 24) {
                     if a != at.0 {
                         at = (a, (0, 0, 0));
                     }
-                    let (c, run) = follow(&o0, &body[a..], &mut at.1);
-                    let c = enc(c.as_bytes());
-                    let n = c.len().saturating_sub(1).min(7);
-                    let p = if run < 48 { 0.9 } else { 0.99 };
-                    if n > 0 {
-                        d = c[..n].iter().map(|&t| (t, p)).collect();
-                    }
-                } else if !g.is_empty() {
-                    d = g.into_iter().take(7).map(|t| (t, 0.99)).collect();
+                    let (f, run) = follow(&o0, &body[a..], &mut at.1);
+                    c = sure(&f, if run < 48 { 0.9 } else { 0.99 });
+                }
+                if c.is_empty() {
+                    c = sure(r, if rn < 24 { 0.9 } else { 0.99 });
+                }
+                if !g.is_empty() || !c.is_empty() {
+                    d = g.into_iter().map(|t| (t, 0.99)).chain(c).collect();
                 }
             }
             self.lm.copy(d);
