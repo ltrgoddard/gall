@@ -394,11 +394,12 @@ impl Dr {
                 m.gpu.run(|e| ops.iter().for_each(|o| o.2(e)));
             }
         }));
-        // the tail may hold image rows: the general path
+        // the tail by verify passes; an image row comes alone
         m.stage(rest);
-        rest.iter().fold(0, |_, &t| {
-            let r = self.pass(m, &[t])[0];
-            self.commit(m, 1, 0);
+        let k = if rest.iter().any(|&t| t >= crate::model::IMG) { 1 } else { 8 };
+        rest.chunks(k).fold(0, |_, c| {
+            let r = self.pass(m, c)[c.len() - 1];
+            self.commit(m, c.len(), c.len() - 1);
             r
         })
     }
