@@ -616,6 +616,35 @@ kernel void keep(U p [[buffer(0)]], A a [[buffer(1)]], GP) {
   W(a + p[1], t) = L(a + p[0], t);
 }
 
+// block 0's q, gate (2 x 3072 at p[1]) and k, v, rel (2432 at p[2])
+// depend on the token id[9] only: a direct-mapped cache of p[0] slots.
+// b: 5 mat-vec grids, the hit, tags, rows. look: on a hit the row in and
+// no groups for the mat-vecs (grids p[3..8]); fill: on a miss the row
+// out. grid 9 x 256
+#define RW 8576
+static device float4 *t0(U p, A a, uint i) {
+  return (device float4 *)(a + (i < 1536 ? p[1] : p[2] - 6144)) + i;
+}
+kernel void look(U p [[buffer(0)]], A a [[buffer(1)]],
+                 device uint *id [[buffer(5)]], device uint *b [[buffer(8)]],
+                 uint i [[thread_position_in_grid]]) {
+  uint k = id[9], s = k % p[0];
+  bool hit = b[16 + s] == k;
+  if (!i)
+    for (uint j = 0; j < 6; j++) b[3 * j] = hit ? 0 : p[3 + j];
+  device float4 *r = (device float4 *)(b + 16 + p[0]) + s * RW / 4;
+  if (hit && i < RW / 4) *t0(p, a, i) = r[i];
+}
+kernel void fill(U p [[buffer(0)]], A a [[buffer(1)]],
+                 device uint *id [[buffer(5)]], device uint *b [[buffer(8)]],
+                 uint i [[thread_position_in_grid]]) {
+  uint k = id[9], s = k % p[0];
+  if (!b[15]) return;
+  device float4 *r = (device float4 *)(b + 16 + p[0]) + s * RW / 4;
+  if (i < RW / 4) r[i] = *t0(p, a, i);
+  if (!i) b[16 + s] = k;
+}
+
 #ifdef ZR
 // the conv input of hv of every row into the ring. grid (18, 1, rows)
 kernel void stor(U p [[buffer(0)]], A a [[buffer(1)]], A cs [[buffer(4)]],

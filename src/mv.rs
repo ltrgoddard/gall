@@ -69,12 +69,29 @@ impl Mv {
         let rb = n_in / blk(ty).0 * blk(ty).1;
         let p = P(n_in as u32, n_out as u32, rb as u32, NE as u32);
         let (f, r, sg) = &self.p[&(k, ty)];
-        call(e, f, &p, b, [rows / r / sg, 1, 1], 32 * sg);
+        match rows {
+            // the grid of a dense mat-vec, read from b[3] when it runs
+            0 => calli(e, f, &p, &b[..3], b[3], 32 * sg),
+            _ => call(e, f, &p, b, [rows / r / sg, 1, 1], 32 * sg),
+        }
+    }
+
+    // threadgroups of a dense mat-vec of n_out rows
+    pub fn groups(&self, ty: u32, n_out: usize) -> usize {
+        let (_, r, sg) = &self.p[&("mv", ty)];
+        n_out / r / sg
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn dense(&self, e: &Enc, ty: u32, w: B, x: B, y: B, n_in: usize, n_out: usize) {
         self.go(e, "mv", ty, &[w, x, y], n_in, n_out, n_out);
+    }
+
+    // dense() on the grid (3 u32) at ind
+    #[allow(clippy::too_many_arguments)]
+    pub fn dense_i(&self, e: &Enc, ty: u32, w: B, x: B, y: B, n_in: usize, n_out: usize,
+                   ind: B) {
+        self.go(e, "mv", ty, &[w, x, y, ind], n_in, n_out, 0);
     }
 
     #[allow(clippy::too_many_arguments)]

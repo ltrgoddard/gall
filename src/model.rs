@@ -19,10 +19,10 @@ pub mod snap;
 
 const N: usize = 2304;
 const OPS: &str = include_str!("ops.metal");
-pub const KINDS: [&str; 20] = [
+pub const KINDS: [&str; 22] = [
     "dots", "elem", "low", "ctl", "rows", "post", "score", "smax", "gather",
     "merge", "top8", "act", "msg", "amax", "best", "pack", "scorew", "gatherw",
-    "fix", "keep",
+    "fix", "keep", "look", "fill",
 ];
 // regions of the activation buffer, in floats. 0 means "none" in params.
 const PRE: usize = N; // prelude output
@@ -149,6 +149,8 @@ pub struct Model {
     // committed before the wait, on the gpu's greedy id; its head waits
     // for ev >= k, which the next step() sets
     pub greedy: bool,
+    // block 0's projections by token id (ops.metal look) and its slots
+    t0: (Buf, usize),
     ev: Ev,
     k: u64,
 }
@@ -316,6 +318,12 @@ impl Model {
         assert!(kvo[48] < 1 << 32, "gall: a context of {n_ctx} is too long");
         let nk = n_ctx.max(1024) + 256;
         let pipes = KINDS.map(|k| (k, gpu.pipe(OPS, "", k))).into();
+        // T0: slots of the block 0 table, 34 KB each
+        let n0 = std::env::var("T0").map_or(4096, |v| v.parse().unwrap()) / 4 * 4;
+        let t0 = gpu.buf(4 * (16 + n0 + n0 * 8576));
+        let b = slice::<u32>(&t0);
+        b[..15].fill(1);
+        b[16..16 + n0].fill(!0);
         Model {
             mv: Mv::new(&gpu, ""),
             pipes,
@@ -357,6 +365,7 @@ impl Model {
             pf: None,
             pre: None,
             greedy: false,
+            t0: (t0, n0),
             ev: gpu.dev.newSharedEvent().unwrap(),
             k: 0,
             g,
@@ -567,14 +576,19 @@ impl Model {
         // a weight mat-vec from a[x] to a[y]
         macro_rules! mv {
             ($n:expr, $t:expr, $x:expr, $y:expr, $ni:expr, $no:expr) => {{
-                let (t, x, y): (T, usize, usize) = ($t, $x, $y);
+                mv!($n, $t, $x, $y, $ni, $no, None)
+            }};
+            ($n:expr, $t:expr, $x:expr, $y:expr, $ni:expr, $no:expr, $g:expr) => {{
+                let (t, x, y, g): (T, usize, usize, Option<usize>) = ($t, $x, $y, $g);
                 let (ty, w) = (t.ty, self.gpu.w(t));
                 ops.push((crate::mv::name(ty), vi, Box::new(move |e: &Enc| {
                     let id = (&self.id, io);
                     let (x, y) = ((&self.a, ro + 4 * x), (&self.a, ro + 4 * y));
-                    match $n {
-                        "up" => self.mv.experts_up(e, t.ty, w, id, x, y, $ni, $no),
-                        "down" => self.mv.experts_down(e, t.ty, w, id, x, y, $ni, $no),
+                    match ($n, g) {
+                        (_, Some(g)) => self.mv.dense_i(e, ty, w, x, y, $ni, $no,
+                            (&self.t0.0, 12 * g)),
+                        ("up", _) => self.mv.experts_up(e, t.ty, w, id, x, y, $ni, $no),
+                        ("down", _) => self.mv.experts_down(e, t.ty, w, id, x, y, $ni, $no),
                         _ => self.mv.dense(e, ty, w, x, y, $ni, $no),
                     }
                 }), Some(($n, t, x, y))));
@@ -648,11 +662,35 @@ impl Model {
                 k!("low", [65, 3, 1], 576, VR, msg, l.ctl, GC);
                 k!("ctl", [N / 2, 3, 1], 32, VR, msg, l.ctl, GC, X, w0, w1, w2);
             }
-            mv!("mv", l.q, x(0), Q, N, 3072);
-            mv!("mv", l.k, x(1), K, N, 1024);
-            mv!("mv", l.v, x(2), K + 1024, N, 1024);
-            mv!("mv", l.rel, x(0), R, N, 384);
-            mv!("mv", l.gate, x(0), G, N, 3072);
+            // block 0 of a token by id: its projections from the table
+            // when they are there (ops.metal look)
+            let b0 = vi == 0 && tok == TID && self.t0.1 > 0;
+            let t0 = |n: &'static str| -> Op {
+                let pr = [(l.q, 3072), (l.k, 1024), (l.v, 1024), (l.rel, 384), (l.gate, 3072)];
+                let mut p = [self.t0.1 as u32, Q as u32, K as u32, 0, 0, 0, 0, 0, 1];
+                for (j, (t, n)) in pr.iter().enumerate() {
+                    p[3 + j] = self.mv.groups(t.ty, *n) as u32;
+                }
+                let pipe = &self.pipes[n];
+                (n, 0, Box::new(move |e: &Enc| {
+                    let mut b = [&self.a, &self.s, &self.kv, &self.cs, &self.id, &self.sh,
+                        &self.k8, &self.t0.0].map(|b| (b, 0));
+                    (b[0].1, b[4].1) = (ro, io);
+                    call(e, pipe, &p, &b, [9, 1, 1], 256)
+                }), None)
+            };
+            if b0 {
+                ops.push(t0("look"));
+            }
+            let g = |j| b0.then_some(j);
+            mv!("mv", l.q, x(0), Q, N, 3072, g(0));
+            mv!("mv", l.k, x(1), K, N, 1024, g(1));
+            mv!("mv", l.v, x(2), K + 1024, N, 1024, g(2));
+            mv!("mv", l.rel, x(0), R, N, 384, g(3));
+            mv!("mv", l.gate, x(0), G, N, 3072, g(4));
+            if b0 {
+                ops.push(t0("fill"));
+            }
             // (cache row, keys, tau) of the token at p
             let at = |p: usize| if l.swa {
                 (p % SW, (p + 1).min(1024), 1.)
