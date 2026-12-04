@@ -1150,9 +1150,8 @@ impl Cp {
     // s grew by a token: the length of the match, what followed it
     fn next<'a>(&mut self, s: &'a [u32]) -> (usize, &'a [u32]) {
         let (mut r, l) = ((0, &[][..]), s.len());
-        let f = |h: u64, &x: &u32| (h ^ x as u64).wrapping_mul(0x100000001b3);
         for n in [12, 3].into_iter().filter(|&n| n <= l) {
-            let h = s[l - n..].iter().fold(n as u64, f);
+            let h = gram(&s[l - n..]);
             let e = self.0.insert(h, l).filter(|&e| s[e - n..e] == s[l - n..]);
             if let Some(e) = e.filter(|_| r.0 == 0) {
                 let m = (1..=e.min(64)).take_while(|i| s[e - i] == s[l - i]);
@@ -1161,6 +1160,24 @@ impl Cp {
         }
         r
     }
+    // the last 12 tokens of s in src, which this indexes: the length of
+    // the match and what followed it there
+    fn seek<'a>(&self, s: &[u32], src: &'a [u32]) -> (usize, &'a [u32]) {
+        let l = s.len();
+        let e = self.0.get(&gram(&s[l.saturating_sub(12)..])).copied();
+        match e.filter(|&e| l >= 12 && e >= 12 && src[e - 12..e] == s[l - 12..]) {
+            Some(e) => {
+                let m = (1..=e.min(l).min(64)).take_while(|i| src[e - i] == s[l - i]);
+                (m.count(), &src[e..])
+            }
+            None => (0, &[]),
+        }
+    }
+}
+
+fn gram(s: &[u32]) -> u64 {
+    let f = |h: u64, &x: &u32| (h ^ x as u64).wrapping_mul(0x100000001b3);
+    s.iter().fold(s.len() as u64, f)
 }
 
 #[test]
@@ -1466,9 +1483,15 @@ impl Srv {
         let mut calls = vec![];
         let (o0, mut at) = (o, (0, (0, 0, 0)));
         let mut cp = Cp(HashMap::new());
-        // at temperature 0, the answer to this prompt the last time
+        // at temperature 0, the answer to this prompt the last time; and
+        // the text of the answers kept, for copies
         let pl = p.len();
         let memo = if sp.temp > 0.0 { vec![] } else { crate::memo::get(&p) };
+        let pt: Vec<u32> = crate::memo::past().concat();
+        let past: String = pt.iter()
+            .map(|&t| String::from_utf8_lossy(&self.tok.txt[t as usize])).collect();
+        let mut pc = Cp(HashMap::new());
+        (1..=pt.len()).for_each(|i| _ = pc.next(&pt[..i]));
         (1..=p.len()).for_each(|i| _ = cp.next(&p[..i]));
         let fin = loop {
             if n == max || self.fed.len() >= self.ctx {
@@ -1595,7 +1618,10 @@ impl Srv {
             self.fed.push(t);
             // a copy of 12 or more tokens goes ahead, as far as the schema
             // takes it
-            let (m, d) = cp.next(&self.fed);
+            let (m, d) = match cp.next(&self.fed) {
+                (m, _) if m < 12 => pc.seek(&self.fed, &pt),
+                c => c,
+            };
             let cut = js.is_some() && st == text;
             let (mut x, p) = (b[1].clone(), if m < 24 { 0.9 } else { 0.99 });
             let d = d.iter().take(if m < 12 { 0 } else { 7 });
@@ -1635,7 +1661,11 @@ impl Srv {
                 }
                 let x = [name.as_bytes(), b"<|content_invoke_tool_json|>", body,
                     &o].concat();
-                let (r, rn) = if fin { ("", 0) } else { recall(&o0, &x) };
+                let (r, rn) = match fin {
+                    true => ("", 0),
+                    _ => [recall(&o0, &x), recall(&past, &x)].into_iter()
+                        .max_by_key(|r| r.1).unwrap(),
+                };
                 let mut c = vec![];
                 if let Some(a) = q.filter(|_| g.is_empty() && rn < 24) {
                     if a != at.0 {
@@ -1664,7 +1694,7 @@ impl Srv {
         };
         self.lm.greedy(false);
         let a = &self.fed[pl.min(self.fed.len())..];
-        if sp.temp <= 0.0 && !a.is_empty() && memo != a {
+        if !a.is_empty() && memo != a {
             crate::memo::put(&p, a);
         }
         let fin = if calls.is_empty() { fin } else { "tool_calls" };
