@@ -176,9 +176,10 @@ digit, `l` for `1` (`fcf2497cled6025d` at 16 and 18 pt), `svc1` for
 table, and the line above or below. Below 14 pt the answers are guesses.
 
 Time does not pay for the loss either. An image row costs a prefill row
-(7.2-9.2 ms) plus the encoder: 2.2-4.4 ms a row for a 156-row page here
-(`gall vis`, shared GPU), 3.8 at 208 rows and 5.5 at 768 in the
-[engine notes](ENGINE.md#vision), as attention in the encoder grows with
+(7.2-9.2 ms) plus the encoder. `gall vis` on pages, shared GPU, medians
+of three: 156 rows 0.66 s (4.2 ms a row), 325 rows 1.07 s (3.3), 520
+rows 2.31 s (4.4); the [engine notes](ENGINE.md#vision) give 3.8 at 208
+rows and 5.5 at 768, as attention in the encoder grows with
 the square of the patches. At 16 pt the four results cost about
 2,783 x 11.4 = 32 s against 5,485 x 7.2 = 39 s as text; at 20 pt the
 pages are slower than text. The density at which pages are clearly
