@@ -1796,8 +1796,11 @@ impl Lm for Ink {
                 }
                 _ => vec![],
             };
-            let (w, h, rgb) = crate::vis::decode(&b, v.max)
-                .ok_or("the image could not be read")?;
+            let (w, h, rgb) = match url.strip_prefix("text:") {
+                Some(t) => crate::page::draw(t),
+                _ => crate::vis::decode(&b, v.max)
+                    .ok_or("the image could not be read")?,
+            };
             let e = v.embed(w, h, &rgb);
             let b: Vec<u8> = e.iter().flat_map(|x| x.to_le_bytes()).collect();
             std::fs::create_dir_all(&dir).ok();

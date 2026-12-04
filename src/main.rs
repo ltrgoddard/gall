@@ -8,6 +8,7 @@
 // gall mvtest [FILTER | synth] (env M: the gguf; see mvtest.rs)
 // gall tok MODEL FILE
 // gall vis MMPROJ IMAGE [REF.f32]
+// gall page SPEC FILE OUT.pgm (see page.rs)
 // gall serve MODEL [--port 9940] [--ctx 102400] (see serve.rs)
 // gall up [CTX] [SERVE FLAGS] | down | log | model | test (see up.rs)
 mod alloc;
@@ -17,6 +18,7 @@ mod gpu;
 mod model;
 mod mv;
 mod mvtest;
+mod page;
 mod serve;
 mod tok;
 mod up;
@@ -84,7 +86,8 @@ fn main() {
             .map(String::from).into();
     }
     // the other commands use the gpu: hold the lock until the exit
-    if !["up", "down", "log", "model", "tok", "serve"].contains(&&*a[1]) {
+    let free = ["up", "down", "log", "model", "tok", "serve", "page"];
+    if !free.contains(&&*a[1]) {
         up::guard(|| ());
         up::lock(true);
     }
@@ -96,6 +99,7 @@ fn main() {
         "tok" => return tok::main(&a[2..]),
         "mvtest" => return mvtest::main(),
         "vis" => return vis::main(&a[2..]),
+        "page" => return page::main(&a[2..]),
         "serve" => return serve::main(&a[2..]),
         _ => {}
     }
