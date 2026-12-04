@@ -55,6 +55,7 @@ accepts a request when the menu shows **Ready** or **Unloaded**.
 - [Engine](docs/ENGINE.md): design, performance and validation
 - [Speculative decoding](docs/DRAFT.md): the drafter
 - [Limits](docs/LIMITS.md): performance limits and open work
+- [Untried ideas](docs/IDEAS.md): a brainstorm of ways past the byte floor
 - [Releasing](docs/RELEASE.md): signed builds
 - [Agent notes](AGENTS.md) and [reference tools](tools/README.md): engine
   development
