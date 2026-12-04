@@ -337,6 +337,9 @@ after the projection, so the table holds the values before the conv.
 Rule out: read `model.rs` for a conv over positions before the first
 projections of block 0.
 
+Not merged: the gain is not shown in timings and the table is 140 MB.
+The code is on branch `block0`.
+
 Built, 4 December 2026 (`T0`, slots of the table, default 4,096; 0
 turns it off). Nothing before the projections reads another position:
 the embedding row, its norm, and block 0's mix and norm (one block in
