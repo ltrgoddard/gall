@@ -2,7 +2,7 @@
 """HTTP lifecycle on a dummy model (no GPU, no lock).
 
 usage: python3 tools/smoke.py GALL MODEL"""
-import json, socket, subprocess, sys, tempfile, time
+import json, os, socket, subprocess, sys, tempfile, time
 from http.client import HTTPConnection
 
 KEY = 'TestKey-AbC123'
@@ -28,12 +28,14 @@ def main(gall, model):
             time.sleep(0.05)
 
     loaded = lambda: json.loads(req('GET', '/health', auth=None)[1])['loaded']
-    with tempfile.NamedTemporaryFile('w') as k:
+    with tempfile.NamedTemporaryFile('w') as k, \
+            tempfile.TemporaryDirectory() as home:
         k.write(KEY + '\n')
         k.flush()
         p = subprocess.Popen([gall, 'serve', model, '--dummy', '--port',
                               str(port), '--idle-unload', '1',
-                              '--api-key-file', k.name])
+                              '--api-key-file', k.name],
+                             env=dict(os.environ, HOME=home))
         try:
             until(lambda: socket.socket().connect_ex(('127.0.0.1', port)) == 0)
             assert not loaded(), 'the server starts unloaded'
