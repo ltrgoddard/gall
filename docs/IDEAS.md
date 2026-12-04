@@ -58,6 +58,28 @@ through one suffix array.
 Rule out: `tools/runs.py` over two sessions of one task, for the share
 of output tokens in runs of 64+ against the other session.
 
+Measured 4 December 2026 with `tools/turns.py --record`: session A is
+the recorded db and code tasks, session B the same tasks with each
+question reworded (`scratch/variant.py`, not committed). The prompt for
+`runs.py` is B's own inputs (system, user and tool messages), then A's
+whole transcript before them. The output is B's text and call
+arguments, joined.
+
+| task | B's tokens out | runs of 16+, own inputs | with A | runs of 64+ |
+| --- | ---: | ---: | ---: | ---: |
+| db | 902 | 0.0% | 49.8% | 0.0% |
+| code | 1,497 | 7.3% | 17.8% | 0.0% |
+
+No output token is in a run of 64+ against the other session, so the
+long-draft case does not occur at this size. Runs of 16-63 do: half of
+the db output repeats the SQL of the past session, in runs of 16+ that
+the copy drafts (7 rows a pass) can already use when the past session
+is in their search text. The code session took another path after the
+second question (21 turns against 13), and only 17.8% repeats. An exact
+hit needs an equal context, and a reworded question changes it. The
+gain is then a copy source wider than the context, not answers without
+decode.
+
 ### Drafts from hidden-state lookup
 
 Each verified token is a free label: the block 7 state and the tokens
@@ -81,6 +103,20 @@ in the same pass as the command's own last rows.
 
 Rule out: the share of tool results in `tools/long.py` transcripts that
 a rule predicts byte for byte.
+
+Measured 4 December 2026 on real tool results, not `long.py` (its tool
+results are fixed files): 36 results from three `tools/turns.py`
+sessions (db and code, two wordings). One result is empty (3%), a
+`grep -l` with no match. A rule that predicts empty output for writes
+(`sed -i`, `mkdir`, `mv`, `cp`, `rm`, `touch`, `cd`, a `>` redirect)
+fires on 3 commands and is right on none: the agent chains a check to
+each write (`sed -i ... && grep -n ...`, a heredoc and then `cat`), and
+one `sed` failed with an error. Of the 8 duckdb results, the box header
+(the first 4 lines, at best predictable from the column names in the
+SQL) is 29% of the characters; the rest are values. In 36 tool turns,
+no result was predicted whole, and the tool itself ran for 0.01-0.12 s
+(median 0.04-0.06 s a session), so the wait to hide is small. Ruled out for this agent
+style.
 
 ## Fewer tokens to read
 
