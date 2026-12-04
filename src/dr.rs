@@ -11,17 +11,20 @@
 //   [--at N,..]] [--cmp R [-o O]] [--drift 1,2,8 [-o O]]:
 // teacher-forced acceptance; --tv: ms of a draft and of a pass by rows
 // (at N tokens of context); --cmp: a pass against stepping; --drift:
-// histories by passes against steps and the reference
+// histories by passes against steps and the reference. 16 rows or more
+// are long passes (Dr::long)
 // gall run MODEL --tokens FILE --draft DRAFTER [--block B] [-n 64] [-c 4096]
 use crate::gguf::{self, Gguf, Tensor};
 use crate::gpu::*;
-use crate::model::{Model, Op, FT};
+use crate::model::{pf::Pf, Model, Op, FT, ROWS};
 use objc2_metal::*;
 use std::time::Instant;
 use crate::mv::{name, Mv};
 use std::collections::HashMap;
 
 const N: usize = 2304;
+// the longest draft a caller hands over (Spec::cp)
+pub const DL: usize = LR - 1;
 const SRC: &str = include_str!("dr.metal");
 const MM: &str = concat!(
     "#include <metal_stdlib>\n",
@@ -29,9 +32,9 @@ const MM: &str = concat!(
     include_str!("mv.metal"),
     include_str!("drm.metal")
 );
-const KINDS: [&str; 14] = [
+const KINDS: [&str; 15] = [
     "tap", "fuse", "norm", "rope", "put", "attn", "silu", "add", "joint", "pl",
-    "amax", "uni", "dsum", "amrg",
+    "amax", "uni", "dsum", "amrg", "lmax",
 ];
 // drm.metal x_*: (type, weight rows per threadgroup at 1 and 2 uses)
 const XT: [(u32, usize, usize); 10] = [(8, 4, 4), (12, 2, 4), (13, 2, 4),
@@ -56,13 +59,34 @@ const LG: usize = JJ + 768;
 const BL: usize = LG + NV; // base logits, 8 rows
 const NV: usize = 201024;
 const FR: usize = BL + 8 * NV; // 4 target features per verify row
-const CF: usize = FR + 32 * N; // the drafter's probability of each draft
+const CF: usize = FR + 4 * ROWS * N; // the drafter's probability of each draft
 const SW: usize = CF + 8; // markov_w2's bias of the shortlist
 const PA: usize = SW + SL; // attention partials: 192 queries x chunks x 130
 // the drafter's head scores a shortlist: the SF tokens of greatest bias and
 // a ring of the last SL - SF new tokens fed
 const SL: usize = 32768;
 const SF: usize = 28672;
+// a long draft: up to LR rows in one prefill-shaped pass (Dr::long)
+pub const LR: usize = 128;
+const CH: usize = 6656; // conv channels per slot, as model.rs
+const NR: usize = 16 + LR; // rows a slot in Lo::cv
+
+// the buffers of long passes, made at the first: per slot the conv ring
+// before the pass by position, then each row's conv inputs; each row's
+// normed output, logits and greedy id; the head's tiles. the pass's
+// position, the position the rings hold, and the drafter's 4 features
+// of each row
+struct Lo {
+    pf: Option<Pf>,
+    cv: Buf,
+    x: Buf,
+    lg: Buf,
+    id: Buf,
+    tl: Buf,
+    mm: Pipe,
+    at: [usize; 2],
+    ft: Vec<f32>,
+}
 
 pub struct Dr {
     g: &'static Gguf,
@@ -89,6 +113,39 @@ pub struct Dr {
     // positions with context: the last run of inject() in a row. what a
     // snapshot restored or the model stepped alone is not in it
     span: std::cell::Cell<(usize, usize)>,
+    lo: std::cell::RefCell<Option<Lo>>,
+}
+
+// a slab's class by its uses (dr.metal uni), and the entry in Dr::t0 of
+// slab 0 used by t rows
+fn cl(t: usize) -> usize {
+    if t < 3 { t } else if t < 9 { 3 } else { 4 }
+}
+const T0: [fn(usize) -> usize; 4] = [|_| 0, |_| 105, |t| 207 + t, |t| 306 + t];
+
+// the f32s of a raw buffer
+fn fl(b: &mut [u8]) -> &mut [f32] {
+    let n = b.len() / 4;
+    unsafe { std::slice::from_raw_parts_mut(b.as_mut_ptr().cast(), n) }
+}
+
+impl Lo {
+    fn new(m: &Model, out: &Tensor) -> Lo {
+        let ht = "#define HT float\n#define HM simdgroup_float8x8\n";
+        let mm = format!("mm_{}", name(out.ty));
+        let mm = m.gpu.pipe(crate::model::pf::MM, ht, &mm);
+        Lo {
+            pf: None,
+            cv: m.gpu.buf(4 * 48 * NR * CH),
+            x: m.gpu.buf(4 * LR * N),
+            lg: m.gpu.buf(4 * LR * out.dims[1]),
+            id: m.gpu.buf(4 * LR),
+            tl: m.gpu.buf(12 * LR / 32),
+            mm,
+            at: [0; 2],
+            ft: vec![],
+        }
+    }
 }
 
 impl Dr {
@@ -119,22 +176,23 @@ impl Dr {
         slice::<f32>(&sb)[..s.len()].copy_from_slice(&s);
         let pipes = KINDS.map(|k| (k, m.gpu.pipe(SRC, "", k))).into();
         let xp = XT.iter().flat_map(|&(t, r, r2)| {
-            [(1, r), (2, r2), (3, 16)].map(|(k, r)| {
-                let n = format!("x_{}{}", name(t), ["_1", "_2", ""][k - 1]);
+            [(1, r), (2, r2), (3, 16), (4, 8)].map(|(k, r)| {
+                let n = ["_1", "_2", "", "_w"][k - 1];
+                let n = format!("x_{}{n}", name(t));
                 ((t, k), (m.gpu.pipe(MM, "", &n), r, &*n.leak()))
             })
         });
         // a dense matrix: slab 0 used by t rows, as uni would place it
-        let t0 = m.gpu.buf(4 * 10 * 136);
-        for t in 1..9 {
-            let e = &mut slice::<u32>(&t0)[10 * [0, 65, 130 + t - 3][t.min(3) - 1]..];
+        let t0 = m.gpu.buf(4 * 16 * (307 + ROWS));
+        for t in 1..=ROWS {
+            let e = &mut slice::<u32>(&t0)[16 * T0[cl(t) - 1](t)..];
             e[1] = t as u32;
             (0..t).for_each(|i| e[2 + i] = 8 * i as u32);
         }
         let d = Dr {
             xp: xp.collect(),
-            ut: m.gpu.buf(4 * 10 * 195),
-            ui: m.gpu.buf(4 * 3 * 12),
+            ut: m.gpu.buf(4 * 16 * 420),
+            ui: m.gpu.buf(4 * 3 * 16),
             t0,
             mv: Mv::new(&m.gpu, ""),
             pipes,
@@ -147,6 +205,7 @@ impl Dr {
             co: [0, 1024, 1024 + n_ctx],
             n_ctx,
             span: Default::default(),
+            lo: Default::default(),
             g,
             w,
             o,
@@ -213,11 +272,13 @@ impl Dr {
     }
 
     // a slab kernel of type ty for t uses of slab 0 (t0) or, with ind, for
-    // the slabs of uni's class t (1, 2, 3 or more uses)
+    // the slabs of uni's class t (1, 2, 3 to 8, 9 or more uses)
     fn x(&self, e: &Enc, ty: u32, t: usize, p: &[u32; 6], b: [B; 3], ind: Option<&Buf>) {
-        let (pipe, r, _) = &self.xp[&(ty, t.min(3))];
+        let k = if ind.is_some() { t } else { cl(t) };
+        let (pipe, r, _) = &self.xp[&(ty, k)];
         let Some(i) = ind else {
-            let b = [b[0], b[1], b[2], (&self.t0, 40 * t.max(3) - 120)];
+            let o = 64 * (T0[k - 1](t) - 105 * (k - 1));
+            let b = [b[0], b[1], b[2], (&self.t0, o)];
             return call(e, pipe, p, &b, [p[1] as usize / r, 1, 1], 32);
         };
         let o = 12 * (4 * t + r.trailing_zeros() as usize - 5);
@@ -234,7 +295,7 @@ impl Dr {
     fn mo<'a>(&'a self, t: &'static Tensor, w: B<'a>, no: usize, x: usize,
               y: usize, ys: usize, nt: usize) -> Op<'a> {
         let p = [t.dims[0], no, t.row(), t.dims[0], ys, 0].map(|v| v as u32);
-        (self.xp[&(t.ty, nt.min(3))].2, 0, Box::new(move |e: &Enc| {
+        (self.xp[&(t.ty, cl(nt))].2, 0, Box::new(move |e: &Enc| {
             self.x(e, t.ty, nt, &p, [w, (&self.b, 4 * x), (&self.b, 4 * y)], None)
         }), None)
     }
@@ -290,7 +351,7 @@ impl Dr {
         v
     }
 
-    // the target on toks at m.pos.. (1 to 8 rows): a weight is read once
+    // the target on toks at m.pos.. (1 to ROWS): a weight is read once
     // for all rows, an expert slab once for the rows that use it, a small
     // op is one dispatch for all rows. taps each row's features. the
     // greedy id after each row; m.pos stays
@@ -316,7 +377,7 @@ impl Dr {
                 gu = y;
                 q.push(("uni", Box::new(move |e: &Enc| {
                     let b = [(&m.id, 0), (&self.ut, 0), (&self.ui, 0)];
-                    call(e, &self.pipes["uni"], &[t as u32], &b, [1, 1, 1], 64)
+                    call(e, &self.pipes["uni"], &[t as u32], &b, [1, 1, 1], 128)
                 })));
             }
             // experts go to the 8 gate_up rows, down's are then summed
@@ -324,11 +385,11 @@ impl Dr {
             let p = [ni, no, w.row(), rs, rs, kx].map(|v| v as u32);
             let b = [m.gpu.w(w), (&m.a, 4 * x), (&m.a, 4 * yy)];
             if mode == "mv" {
-                let n = self.xp[&(w.ty, t.min(3))].2;
+                let n = self.xp[&(w.ty, cl(t))].2;
                 fl.push((q.len(), w.len, 0));
                 q.push((n, Box::new(move |e: &Enc| self.x(e, w.ty, t, &p, b, None))));
             }
-            for k in (1..4).filter(|_| mode != "mv") {
+            for k in (1..5).filter(|_| mode != "mv") {
                 let n = self.xp[&(w.ty, k)].2;
                 fl.push((q.len(), w.len / 128, k));
                 q.push((n, Box::new(move |e: &Enc| self.x(e, w.ty, k, &p, b, Some(&self.ui)))));
@@ -349,14 +410,14 @@ impl Dr {
             // every dispatch in its own command buffer: read as shares. the
             // floor: its bytes at 87 GB/s, slabs as uni counted them
             let mut by = std::collections::BTreeMap::<_, [f64; 3]>::new();
-            let (mut u, mut f) = ([1; 4], fl.iter().peekable());
+            let (mut u, mut f) = ([1; 5], fl.iter().peekable());
             for (i, o) in q.iter().enumerate() {
                 let t = m.gpu.run(|e| o.1(e));
                 if o.0 == "uni" {
                     let s = slice::<u32>(&self.ut);
-                    for k in 1..4 {
-                        let n = |j| s[(65 * k - 65 + j) * 10 + 1] > 0;
-                        u[k] = (0..65).take_while(|&j| n(j)).count();
+                    for k in 1..5 {
+                        let n = |j| s[(105 * k - 105 + j) * 16 + 1] > 0;
+                        u[k] = (0..105).take_while(|&j| n(j)).count();
                     }
                 }
                 let b = f.next_if(|x| x.0 == i).map_or(0, |x| x.1 * u[x.2]);
@@ -393,6 +454,109 @@ impl Dr {
         let ops: Vec<Op> = (1..=k).flat_map(|r| self.inject(pos + r, r)).collect();
         if k > 0 {
             m.gpu.run(|e| ops.iter().for_each(|o| o.2(e)));
+        }
+    }
+
+    // a long draft: toks, the anchor and its drafts (16 to LR), in one
+    // prefill-shaped pass at m.pos: the greedy id after each row, whose
+    // logits logits() gives as row ROWS + i. m.pos stays; ring() sets the
+    // conv rings for the position kept to
+    pub fn long(&self, m: &mut Model, toks: &[u32]) -> Vec<u32> {
+        let (t, pos, out) = (toks.len(), m.pos, &m.g.t["output.weight"]);
+        let mut lo = self.lo.borrow_mut();
+        let lo = lo.get_or_insert_with(|| Lo::new(m, out));
+        // each ring by position, before the pass writes it
+        let cv = slice::<f32>(&lo.cv);
+        let cs = fl(m.raw()[1]);
+        for s in 0..48 {
+            for p in pos.saturating_sub(16)..pos {
+                let r = &cs[(16 * s + p % 16) * CH..][..CH];
+                cv[(s * NR + p + 16 - pos) * CH..][..CH].copy_from_slice(r);
+            }
+        }
+        (lo.ft, lo.at) = (vec![0.; 4 * N * t], [pos, m.top.max(pos)]);
+        m.verify(&mut lo.pf, toks, &mut lo.ft, (&lo.cv, 16, NR));
+        let x = slice::<f32>(&lo.x);
+        for (i, f) in lo.ft.chunks(4 * N).enumerate() {
+            x[i * N..][..N].copy_from_slice(&f[3 * N..]);
+        }
+        // the head on prefill's tiles of 32 rows
+        let tl = slice::<u32>(&lo.tl);
+        for i in 0..t.div_ceil(32) {
+            let n = (t.div_ceil(8) * 8 - 32 * i).min(32);
+            tl[3 * i..][..3].copy_from_slice(&[0, 32 * i as u32, n as u32]);
+        }
+        let no = out.dims[1];
+        let p = [N, no, out.row(), 0, 0, N, 0, no].map(|v| v as u32);
+        let c = m.g.f("inkling2.final_logit_softcapping") as f32;
+        let nv = m.g.u("inkling2.vocab_size_unpadded");
+        let q = [nv, no, c.to_bits() as usize].map(|v| v as u32);
+        m.gpu.run(|e| {
+            let b = [m.gpu.w(out), (&lo.x, 0), (&lo.lg, 0), (&lo.tl, 0),
+                (&lo.tl, 0)];
+            call(e, &lo.mm, &p, &b, [no / 64, t.div_ceil(32), 1], 128);
+            let b = [(&lo.lg, 0), (&lo.id, 0)];
+            call(e, &self.pipes["lmax"], &q, &b, [1, t, 1], 1024)
+        });
+        slice::<u32>(&lo.id)[..t].to_vec()
+    }
+
+    // after long(): the conv rings for position n, the 16 rows before it
+    // from before the pass or from its rows
+    fn ring(&self, m: &mut Model, n: usize) {
+        let lo = self.lo.borrow();
+        let lo = lo.as_ref().unwrap();
+        let ([pos, top], cv) = (lo.at, &lo.cv);
+        let (cs, cv) = (fl(m.raw()[1]), slice::<f32>(cv));
+        for s in 0..48 {
+            for p in n.saturating_sub(16)..n {
+                let r = &cv[(s * NR + p + 16 - pos) * CH..][..CH];
+                cs[(16 * s + p % 16) * CH..][..CH].copy_from_slice(r);
+            }
+        }
+        // rows before the pass and past the old top were not rewritten
+        m.top = n.max(top);
+    }
+
+    // the drafter's context of rows of the long pass, ROWS at a time
+    fn feat(&self, m: &Model, rows: std::ops::Range<usize>) {
+        let lo = self.lo.borrow();
+        let lo = lo.as_ref().unwrap();
+        for c in rows.collect::<Vec<_>>().chunks(ROWS) {
+            for (i, &r) in c.iter().enumerate() {
+                let f = &lo.ft[4 * N * r..][..4 * N];
+                let b = &mut slice::<f32>(&self.b)[FR + 4 * N * i..];
+                b[..4 * N].copy_from_slice(f);
+            }
+            let ops = c.iter().enumerate();
+            let ops = ops.flat_map(|(i, &r)| self.inject(lo.at[0] + r, i));
+            let ops: Vec<Op> = ops.collect();
+            m.gpu.run(|e| ops.iter().for_each(|o| o.2(e)));
+        }
+    }
+
+    // keep rows 0..=k of the long pass: position, conv rings, drafter
+    // context
+    pub fn keep(&self, m: &mut Model, k: usize) {
+        let pos = self.lo.borrow().as_ref().unwrap().at[0];
+        self.ring(m, pos + k + 1);
+        self.feat(m, 0..k + 1);
+        m.pos = pos + k + 1;
+    }
+
+    // the logits and the greedy id after row r of the last pass, or of
+    // row r - ROWS of the last long one
+    pub fn logits(&self, m: &Model, r: usize) -> Vec<f32> {
+        let Some(i) = r.checked_sub(ROWS) else { return m.logits_row(r) };
+        let lo = self.lo.borrow();
+        let n = m.g.u("inkling2.vocab_size_unpadded");
+        slice::<f32>(&lo.as_ref().unwrap().lg)[i * NV..][..n].to_vec()
+    }
+
+    pub fn greedy(&self, m: &Model, r: usize) -> u32 {
+        match r.checked_sub(ROWS) {
+            Some(i) => slice::<u32>(&self.lo.borrow().as_ref().unwrap().id)[i],
+            None => slice::<u32>(&m.id)[16 * r + 8],
         }
     }
 
@@ -450,6 +614,18 @@ impl Dr {
         }
         let hit = st.d.get(st.r - 1).copied().is_some_and(|d| st.see(d.1, d.0 == tok));
         st.s = (st.s + 1) * hit as usize;
+        // rows of a long pass past the rings' position (taken against the
+        // greedy ids) move it on
+        if hit && st.r <= st.j && st.lr > 0 {
+            if m.pos + 1 > st.lr {
+                self.feat(m, st.r..st.r + 1);
+                self.ring(m, m.pos + 1);
+                st.lr = m.pos + 1;
+            }
+            (m.pos, st.r, st.n, st.rows[1]) = (m.pos + 1, st.r + 1, st.n + 1, st.rows[1] + 1);
+            st.pos = m.pos;
+            return ROWS + st.r - 1;
+        }
         if hit && st.r <= st.j {
             let ops = self.inject(m.pos, st.r);
             m.gpu.go(|e| ops.iter().for_each(|o| o.2(e)));
@@ -457,22 +633,46 @@ impl Dr {
             st.pos = m.pos;
             return st.r - 1;
         }
+        if st.lr > 0 && st.lr != m.pos {
+            self.ring(m, m.pos);
+        }
+        st.lr = 0;
         // the draft past the verified rows was scored by tok as well: if
         // it holds, so does the rest
-        st.kept[st.r - 1] += (st.j > 0) as usize;
+        st.kept[(st.r - 1).min(ROWS - 1)] += (st.j > 0) as usize;
         let mut d = if hit { st.d.split_off(st.r) } else { vec![] };
         let on = st.block.map_or(st.on(), |b| b > 0);
         let nd = st.block.unwrap_or(if on || st.n >= st.due[0] { st.nb() } else { 0 });
         // a longer draft from elsewhere (a copy, serve.rs) costs nothing
-        let cp = st.cp.len() > d.len();
-        if cp {
+        // and what is left of one that held is still a copy
+        let cp = st.cp.len() > d.len() || st.dc && !d.is_empty();
+        if st.cp.len() > d.len() {
             d = std::mem::take(&mut st.cp);
         } else if d.is_empty() && nd > 0 {
             d = self.draft(m, tok, nd);
             st.fresh(&d, on);
         }
         let room = self.n_ctx - 1 - m.pos;
-        let j = (st.plan(&d, st.s).0 * (on || cp) as usize).min(room);
+        let (j, e) = st.plan(&d, st.s);
+        let j = (j * (on || cp) as usize).min(room);
+        // a copy that pays more in one long pass: rows to the first that
+        // is not the greedy id keep their context now
+        let l = if !cp || st.block.is_some() { 0 } else {
+            st.long(&d, st.s, e / st.tv[j + 1])
+        };
+        if l > 0 && l <= room {
+            let toks = d[..l].iter().map(|x| x.0);
+            let toks: Vec<u32> = [tok].into_iter().chain(toks).collect();
+            let g = self.long(m, &toks);
+            let k = (0..l).find(|&i| g[i] != d[i].0).unwrap_or(l);
+            self.ring(m, m.pos + k + 1);
+            self.feat(m, 0..k + 1);
+            m.pos += 1;
+            (st.d, st.j, st.r, st.pos) = (d, l, 1, m.pos);
+            (st.lr, st.dc) = (m.pos + k, true);
+            (st.n, st.rows[0]) = (st.n + 1, st.rows[0] + l);
+            return ROWS;
+        }
         if j == 0 {
             self.step(m, tok);
         } else {
@@ -480,7 +680,7 @@ impl Dr {
             self.pass(m, &toks);
             (m.pos, m.top) = (m.pos + 1, m.top.max(m.pos + 1 + j));
         }
-        (st.d, st.j, st.r, st.pos) = (d, j, 1, m.pos);
+        (st.d, st.j, st.r, st.pos, st.dc) = (d, j, 1, m.pos, cp);
         (st.n, st.rows[0]) = (st.n + 1, st.rows[0] + j);
         0
     }
@@ -489,7 +689,7 @@ impl Dr {
     pub fn generate(&self, m: &mut Model, mut next: u32, st: &mut Spec, mut emit: impl FnMut(u32) -> bool) {
         while emit(next) {
             let r = self.next(m, st, next);
-            next = slice::<u32>(&m.id)[16 * r + 8];
+            next = self.greedy(m, r);
         }
     }
 
@@ -568,12 +768,13 @@ impl Dr {
 // the output does not change from run to run
 pub struct Spec {
     pub block: Option<usize>, // a fixed count of drafts per round; 0: none
-    pub q: [[f64; 12]; 2],    // acceptance of a draft by its probability,
+    pub q: [[f64; 13]; 2],    // acceptance of a draft by its probability,
                               // after < 3 or >= 3 tokens foretold in a row
     pub e: [f64; 2],          // tokens and seconds to expect of a draft
-    pub tv: [f64; 9],         // a pass by rows
+    pub tv: [f64; ROWS + 1],  // a pass by rows
+    pub tl: [f64; 4],         // a long pass of 16, 32, 64 and 128 rows
     pub td: [f64; 8],         // a draft by length
-    pub kept: [usize; 8],     // passes by drafts kept
+    pub kept: [usize; ROWS],  // passes by drafts kept
     pub rows: [usize; 2],     // drafts verified, and kept
     pub drafts: usize,
     pub n: usize,
@@ -583,6 +784,8 @@ pub struct Spec {
     r: usize,           // d[r - 1] is the draft of the token to come
     pos: usize,         // the model's position then
     s: usize,           // tokens in a row the drafts in hand foretold
+    lr: usize,          // rows of a long pass in hand: the rings' position
+    dc: bool,           // the draft in hand is a copy
     due: [usize; 2],       // off: the next draft is at n = due[0]; the gap
     hits: [f64; 2],        // of this draft, and their mean
 }
@@ -590,17 +793,21 @@ pub struct Spec {
 impl Spec {
     pub fn new() -> Spec {
         let ms = |v: [f64; 8]| v.map(|x| 1e-3 * x);
-        let tv = [40.2, 63., 85., 97., 107., 117., 126., 136.];
+        let tv = [40.2, 63., 85., 97., 107., 117., 126., 136., 166., 184., 193.,
+            205., 216.];
         Spec {
             block: None,
             // as measured over 13 workloads of 400 tokens
-            q: [[5., 11., 13., 26., 29., 41., 47., 55., 62., 68., 72., 91.],
-                [5., 19., 22., 29., 35., 45., 54., 65., 69., 76., 80., 96.]]
+            q: [[5., 11., 13., 26., 29., 41., 47., 55., 62., 68., 72., 91.,
+                 96.],
+                [5., 19., 22., 29., 35., 45., 54., 65., 69., 76., 80., 96.,
+                 98.]]
                 .map(|q| q.map(|v| v / 100.)),
             e: [1., 0.055],
             tv: std::array::from_fn(|i| 1e-3 * tv[i.max(1) - 1]),
             td: ms([0., 6.3, 6.8, 7.4, 7.7, 8.1, 8.4, 8.8]),
-            kept: [0; 8],
+            tl: [0.51, 0.66, 0.96, 1.46],
+            kept: [0; ROWS],
             rows: [0; 2],
             drafts: 0,
             n: 0,
@@ -610,19 +817,25 @@ impl Spec {
             r: 1,
             pos: 0,
             s: 0,
+            lr: 0,
+            dc: false,
             due: [0; 2],
             hits: [0., 2.],
         }
     }
 
-    // a probability's place in q: half steps of its logit, 0.12 to 0.97
+    // a probability's place in q: half steps of its logit, 0.12 to 0.97;
+    // 12, a draft its maker holds certain (0.995 and over: long passes)
     fn bin(p: f32) -> usize {
+        if p >= 0.995 {
+            return 12;
+        }
         (4. + 2. * (p / (1. - p)).ln()).clamp(0., 11.) as usize
     }
 
     // forget the draft in hand: the model was moved by other hands
     pub fn drop(&mut self) {
-        (self.j, self.r) = (0, 1);
+        (self.j, self.r, self.lr) = (0, 1, 0);
         self.d.clear();
     }
 
@@ -654,14 +867,35 @@ impl Spec {
     fn plan(&self, d: &[(u32, f32)], s: usize) -> (usize, f64) {
         let (mut p, mut e) = (1., 1.);
         let rate = (self.e[0] / self.e[1]).max(1. / self.tv[1]);
-        for (j, x) in d.iter().take(7).enumerate() {
+        for (j, x) in d.iter().take(ROWS - 1).enumerate() {
             p *= self.q(s + j, x.1);
             if self.block.is_none() && p < rate * (self.tv[j + 2] - self.tv[j + 1]) {
                 return (j, e);
             }
             e += p;
         }
-        (d.len().min(7), e)
+        (d.len().min(ROWS - 1), e)
+    }
+
+    // seconds of a long pass of l rows, between the points of tl
+    fn tl(&self, l: usize) -> f64 {
+        let i = (l.max(16).ilog2() as usize - 4).min(2);
+        let a = (16 << i) as f64;
+        self.tl[i] + (self.tl[i + 1] - self.tl[i]) * (l as f64 - a) / a
+    }
+
+    // the drafts of d to verify in one long pass, if that gives more
+    // tokens a second than rate; else 0
+    fn long(&self, d: &[(u32, f32)], s: usize, mut rate: f64) -> usize {
+        let (mut p, mut e, mut l) = (1., 1., 0);
+        for (j, x) in d.iter().take(LR - 1).enumerate() {
+            p *= self.q(s + j, x.1);
+            e += p;
+            if j >= 14 && e / self.tl(j + 2) > rate {
+                (l, rate) = (j + 1, e / self.tl(j + 2));
+            }
+        }
+        l
     }
 
     // a new draft: the tokens and seconds to expect of it over its
@@ -722,13 +956,22 @@ pub fn main(a: &[String]) {
         for n in at {
             dr.feed(&mut m, &all[k..n.clamp(k + 1, np)]);
             k = n.clamp(k + 1, np);
-            let mut i0 = np;
+            let mut i0 = 0;
             let d = md(&mut || drop(dr.draft(&m, all[np], 7)));
             print!("at {}: d(7) {d:.1}", m.pos);
             for r in a[i + 1].split(',').map(|v| v.parse::<usize>().unwrap()) {
                 print!(" t({r}) {:.1}", md(&mut || {
-                    dr.pass(&m, &all[i0..i0 + r]);
-                    dr.commit(&mut m, r, r - 1);
+                    // gen.txt again from its start when it runs out
+                    let g = &all[np..];
+                    let t = (i0..i0 + r).map(|k| g[k % g.len()]);
+                    let t: Vec<u32> = t.collect();
+                    if r >= 16 {
+                        dr.long(&mut m, &t);
+                        dr.keep(&mut m, r - 1);
+                    } else {
+                        dr.pass(&m, &t);
+                        dr.commit(&mut m, r, r - 1);
+                    }
                     i0 += r;
                 }));
             }
@@ -783,6 +1026,15 @@ pub fn main(a: &[String]) {
                 if r == 1 {
                     m.step(all[np - 1 + q]);
                     v.push(m.logits());
+                    continue;
+                }
+                // an odd r keeps half the rows of each long pass: the
+                // rings put back from its middle
+                if r >= 16 {
+                    let h = if r % 2 == 1 { k.div_ceil(2) } else { k };
+                    dr.long(&mut m, &all[np - 1 + q..][..k]);
+                    v.extend((0..h).map(|j| dr.logits(&m, ROWS + j)));
+                    dr.keep(&mut m, h - 1);
                     continue;
                 }
                 dr.pass(&m, &all[np - 1 + q..][..k]);

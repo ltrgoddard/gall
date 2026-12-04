@@ -185,7 +185,7 @@ typedef device const packed_float4 *X4;
 // of each group as in mv.metal; a slab costs a dot per use and weight
 #define XI(F, R, C) \
 kernel void x_##F##_##C(ARG) { \
-    device const uint *u = tab + (65*(C - 1) + tg.y)*10; \
+    device const uint *u = tab + (105*(C - 1) + tg.y)*16; \
     if (!u[1]) return; \
     TGX(TG_##F) \
     uint U = p.n_in/8, gb = p.rb*256/p.n_in, r0 = tg.x*R; \
@@ -215,7 +215,7 @@ kernel void x_##F##_##C(ARG) { \
 // sums, so simd_sum adds what XI's lanes held: the same bits
 #define XI2(F, R, C) \
 kernel void x_##F##_##C(ARG) { \
-    device const uint *u = tab + (65*(C - 1) + tg.y)*10; \
+    device const uint *u = tab + (105*(C - 1) + tg.y)*16; \
     if (!u[1]) return; \
     TGX(TG_##F) \
     uint U = p.n_in/8, gb = p.rb*256/p.n_in, r0 = tg.x*R, j = l%16; \
@@ -245,7 +245,7 @@ kernel void x_##F##_##C(ARG) { \
     } \
 }
 
-// class 3, 3 uses or more, on 8x8 simdgroup matrices: a dot costs 8
+// class 3, 3 to 8 uses, on 8x8 simdgroup matrices: a dot costs 8
 // multiplies a weight, a tile 8 whatever its uses. a threadgroup takes 16
 // rows, two tiles. per 32 inputs lane (m, n) decodes unit 4q + n/2 of row
 // m once: its weights i and 4 + i are row m, columns n and n + 1 of tile
@@ -255,7 +255,7 @@ kernel void x_##F##_##C(ARG) { \
 #define TE(a) (*(thread float2 *)&(a).thread_elements())
 #define XT(F) \
 kernel void x_##F(ARG) { \
-    device const uint *u = tab + (130 + tg.y)*10; \
+    device const uint *u = tab + (210 + tg.y)*16; \
     uint c = u[1], m = (l/4 & 4) + l/2%4, n = (l/4 & 2)*2 + l%2*2, \
          gb = p.rb*256/p.n_in, r0 = tg.x*16 + m, \
          e0 = u[2 + min(n, c - 1)], e1 = u[2 + min(n + 1, c - 1)]; \
@@ -286,8 +286,50 @@ kernel void x_##F(ARG) { \
         if (n + 1 < c) YU(e1)[r0 + 8*j] = v[1]; \
     } \
 }
+// class 4, 9 to 16 uses: as class 3 with two tiles of inputs, uses n,
+// n + 1 and n + 8, n + 9, against each decode, and 8 rows a threadgroup
+// (16 spill)
+#define XW(F) \
+kernel void x_##F##_w(ARG) { \
+    device const uint *u = tab + (315 + tg.y)*16; \
+    uint c = u[1], m = (l/4 & 4) + l/2%4, n = (l/4 & 2)*2 + l%2*2, \
+         gb = p.rb*256/p.n_in, r0 = tg.x*8 + m; \
+    if (!c) return; \
+    uint e[4] = {u[2 + n], u[3 + n], u[2 + min(n + 8, c - 1)], \
+                 u[2 + min(n + 9, c - 1)]}; \
+    TGX(TG_##F) \
+    W w0 = w + ((ulong)u[0]*p.n_out + r0)*p.rb; \
+    X xs[4]; \
+    for (uint h = 0; h < 4; h++) xs[h] = XU(e[h]) + (m & 1)*NH_##F; \
+    simdgroup_float8x8 a, b[8], s[8]; \
+    for (uint i = 0; i < 8; i++) \
+        s[i] = make_filled_simdgroup_matrix<float, 8>(0.f); \
+    for (uint k = 0; k < p.n_in/32; k++) { \
+        uint g = k/8, q = k%8, o = 256*g + xo_##F(4*q + m/2); \
+        for (uint h = 0; h < 2; h++) { \
+            float4 xa = *(X4)(xs[2*h] + o), xb = *(X4)(xs[2*h + 1] + o); \
+            for (uint i = 0; i < 4; i++) \
+                TE(b[4*h + i]) = float2(xa[i], xb[i]); \
+        } \
+        float4 va, vb; \
+        float d = d_##F(w0 + g*gb, 4*q + n/2, va, vb, tgg); \
+        va *= d, vb *= d; \
+        for (uint i = 0; i < 4; i++) { \
+            TE(a) = float2(va[i], vb[i]); \
+            simdgroup_multiply_accumulate(s[i], a, b[i], s[i]); \
+            simdgroup_multiply_accumulate(s[4 + i], a, b[4 + i], s[4 + i]); \
+        } \
+    } \
+    for (uint h = 0; h < 2; h++) { \
+        float2 v = TE(s[4*h]) + TE(s[4*h + 1]) + \
+                   (TE(s[4*h + 2]) + TE(s[4*h + 3])); \
+        if (n + 8*h < c) YU(e[2*h])[r0] = v[0]; \
+        if (n + 8*h + 1 < c) YU(e[2*h + 1])[r0] = v[1]; \
+    } \
+}
 // rows per threadgroup at 1 and 2 uses, as XT in dr.rs
-#define XS(F, R) XI(F, R, 1) XI(F, 4, 2) XT(F)
+#define XS(F, R) XI(F, R, 1) XI(F, 4, 2) XT(F) XW(F)
 XS(q8_0, 4) XS(q4_k, 2) XS(q5_k, 2) XS(q6_k, 2) XS(iq2_xxs, 8) XS(iq4_nl, 2)
-XS(nvfp4, 2) XI2(iq2_xs, 8, 1) XI2(iq2_xs, 8, 2) XT(iq2_xs) XI2(iq2_s, 8, 1)
-XI2(iq2_s, 8, 2) XT(iq2_s) XI2(iq3_xxs, 8, 1) XI(iq3_xxs, 4, 2) XT(iq3_xxs)
+XS(nvfp4, 2) XI2(iq2_xs, 8, 1) XI2(iq2_xs, 8, 2) XT(iq2_xs) XW(iq2_xs)
+XI2(iq2_s, 8, 1) XI2(iq2_s, 8, 2) XT(iq2_s) XW(iq2_s) XI2(iq3_xxs, 8, 1)
+XI(iq3_xxs, 4, 2) XT(iq3_xxs) XW(iq3_xxs)

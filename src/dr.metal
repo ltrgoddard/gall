@@ -225,32 +225,32 @@ kernel void amax(U p [[buffer(0)]], A b [[buffer(1)]],
 }
 
 // the expert slabs of a pass's rows by class, for drm.metal x_*: uses 1,
-// 2, 3 or more. entry j of class k (65 entries of 10 per class) is (id, c
-// uses, use i: row t << 3 | k), in order of first use. ind: the grids of
-// class k at 2, 4, 8, 16 weight rows per threadgroup. one group of 64:
-// thread e is use k = e % 8 of row e / 8. p: 0 rows
+// 2, 3 to 8, 9 or more. entry j of class k (105 entries of 16 a class)
+// is (id, c uses, use i: row t << 3 | k), in order of first use. ind:
+// the grids of class k at 2, 4, 8, 16 weight rows per threadgroup. one
+// group of 128: thread e is use k = e % 8 of row e / 8. p: 0 rows
 kernel void uni(U p [[buffer(0)]], U id [[buffer(1)]],
                 device uint *tab [[buffer(2)]],
                 device uint *ind [[buffer(3)]],
                 uint e [[thread_index_in_threadgroup]]) {
-  threadgroup uint fk[64];
+  threadgroup uint fk[128];
   uint n = 8 * p[0], x = id[16 * (e / 8) + e % 8], f = e, c = 0, r = 0, j = 0;
   for (uint i = 0; i < n; i++) {
     bool s = id[16 * (i / 8) + i % 8] == x;
     c += s, r += s && i < e, f = s ? min(f, i) : f;
   }
-  uint k = min(c, 3u); // the class of a first use, else 0
+  uint k = c < 3 ? c : c < 9 ? 3 : 4; // the class of a first use, else 0
   fk[e] = e < n && f == e ? k : 0;
   threadgroup_barrier(mem_flags::mem_threadgroup);
   for (uint i = 0; i < f; i++) j += fk[i] == k;
   if (e < n) {
-    device uint *o = tab + (65 * (k - 1) + j) * 10;
+    device uint *o = tab + (105 * (k - 1) + j) * 16;
     if (f == e) o[0] = x, o[1] = c;
     o[2 + r] = e / 8 << 3 | e % 8;
   }
-  if (e >= 3) return;
-  for (uint i = j = 0; i < 64; i++) j += fk[i] == e + 1;
-  tab[(65 * e + j) * 10 + 1] = 0; // the end, as a grid is not empty
+  if (e >= 4) return;
+  for (uint i = j = 0; i < 128; i++) j += fk[i] == e + 1;
+  tab[(105 * e + j) * 16 + 1] = 0; // the end, as a grid is not empty
   for (uint r = 0; r < 4; r++) {
     device uint *o = ind + (e * 4 + r) * 3;
     o[0] = 1152 >> r, o[1] = max(j, 1u), o[2] = 1;
@@ -265,4 +265,33 @@ kernel void dsum(U p [[buffer(0)]], A a [[buffer(1)]], GP) {
   float o = 0;
   for (uint k = 0; k < 8; k++) o += g[k * N];
   a[gp.y * p[2] + p[1] + e] = o;
+}
+
+// the logits of row gp.y softcapped in place, c tanh(x / c), as the
+// step's amax, and the row's greedy id to o[gp.y]: the first of the
+// greatest. one group of 1024 a row. p: 0 count, 1 row stride, 2 c
+kernel void lmax(U p [[buffer(0)]], A l [[buffer(1)]],
+                 device uint *o [[buffer(2)]],
+                 uint3 gp [[threadgroup_position_in_grid]],
+                 uint t [[thread_index_in_threadgroup]],
+                 uint ln [[thread_index_in_simdgroup]],
+                 uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float bv[32];
+  threadgroup uint bi[32];
+  float c = as_type<float>(p[2]), m = -1e30;
+  uint k = ~0u;
+  l += (ulong)gp.y * p[1];
+  for (uint i = t; i < p[0]; i += 1024) {
+    float v = c * precise::tanh(l[i] / c);
+    l[i] = v;
+    if (v > m) m = v, k = i;
+  }
+  float b = simd_max(m);
+  k = simd_min(m == b ? k : ~0u);
+  if (!ln) bv[sg] = b, bi[sg] = k;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (t) return;
+  for (uint i = 0; i < 32; i++)
+    if (bv[i] > b || (bv[i] == b && bi[i] < k)) b = bv[i], k = bi[i];
+  o[gp.y] = k;
 }
