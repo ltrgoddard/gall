@@ -1634,8 +1634,7 @@ impl Srv {
                         at = (a, (0, 0, 0));
                     }
                     let (f, run) = follow(&o0, &body[a..], &mut at.1);
-                    let k = (run >= 48) as usize + (run >= 256) as usize;
-                    c = sure(&f, [0.9, 0.99, 0.995][k]);
+                    c = sure(&f, if run < 48 { 0.9 } else { 0.99 });
                 }
                 if c.is_empty() {
                     c = sure(r, if rn < 24 { 0.9 } else { 0.99 });
