@@ -885,10 +885,13 @@ impl Spec {
     }
 
     // the drafts of d to verify in one long pass, if that gives more
-    // tokens a second than rate; else 0
+    // tokens a second than rate; else 0. only drafts their maker holds
+    // certain (bin 12): acceptance comes in runs, and a run of hits
+    // lifts any bin until a long pass of copied text keeps a few rows
     fn long(&self, d: &[(u32, f32)], s: usize, mut rate: f64) -> usize {
         let (mut p, mut e, mut l) = (1., 1., 0);
-        for (j, x) in d.iter().take(LR - 1).enumerate() {
+        let d = d.iter().take_while(|x| Spec::bin(x.1) == 12);
+        for (j, x) in d.take(LR - 1).enumerate() {
             p *= self.q(s + j, x.1);
             e += p;
             if j >= 14 && e / self.tl(j + 2) > rate {
