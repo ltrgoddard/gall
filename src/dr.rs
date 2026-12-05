@@ -666,7 +666,8 @@ impl Dr {
         let j = (j * (on || cp) as usize).min(room);
         // a copy that pays more in one long pass: rows to the first that
         // is not the greedy id keep their context now
-        let l = if !cp || st.block.is_some() { 0 } else {
+        // (its head is the whole vocabulary: none under Model::head)
+        let l = if !cp || st.block.is_some() || m.only().is_some() { 0 } else {
             st.long(&d, st.s, e / st.tv[j + 1])
         };
         if l > 0 && l <= room {
