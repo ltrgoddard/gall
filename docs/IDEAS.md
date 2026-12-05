@@ -1,29 +1,60 @@
-# Untried ideas
+# Ideas past the byte floor
 
-A brainstorm of 4 December 2026 for more speed on the 24 GB M2 Air.
-Nothing here is built or measured. Each estimate is derived from the
-figures in [limits](LIMITS.md), [speculative decoding](DRAFT.md) and
-[a fixed output format](FORMAT.md), and each idea names the measurement
-that would rule it out.
+A brainstorm of 4 December 2026 for more speed on the 24 GB M2 Air,
+and what each idea gave when it was built or measured on 4 and 5
+December. Each estimate is derived from the figures in
+[limits](LIMITS.md), [speculative decoding](DRAFT.md) and
+[a fixed output format](FORMAT.md).
 
 The floor in limits is 33 ms for one token that reads 2.9 GB once. The
 ideas below do not lower that read. They get more tokens from one read,
 need fewer tokens for the same work, or skip the read.
 
-| Idea | Exact | Estimate |
+| Idea | Estimate | Outcome |
 | --- | --- | --- |
-| Eight streams on one read | yes, per stream | 59 tokens/s summed, against 25 |
-| Stored rows for files | no | 65 MB read against 14 s of prefill |
-| Tool output as an image | no | prefill, by tokens per image |
-| Skimmed rows | no | prefill 2-3 times faster for tool output |
-| Handles in place of copies | changes output | 82.6% fewer tokens on a code edit |
-| Answers from past turns | yes | a hit costs prefill, not decode |
-| Drafts from hidden-state lookup | yes | more rows kept a pass |
-| The agent runs ahead of the shell | yes, after rollback | the wait for each tool |
-| Block 0 by token id | yes | one block's projections |
-| Columns the activation zeroed | yes, if zeros are exact | part of 16.1 ms |
-| One dispatch a token | yes | up to 3 ms of 40 |
-| Head beside the next token | yes | up to 3.6 ms, if the bus has room |
+| Eight streams on one read | 59 tokens/s summed, against 25 | not tried |
+| Answers from past turns | a hit costs prefill, not decode | built: a copy source, 3.20 tokens a round against 2.33 on reworded questions |
+| Known tokens of a tool turn | 24 forced tokens a call | 4 template tokens fed ahead; forced tokens save nothing |
+| Longer passes for certain drafts | 9 ms a row | built, off: 13 rows cost what 8 do a token, 128 rows need 87 kept |
+| Drafts from hidden-state lookup | more rows kept a pass | not tried |
+| The agent runs ahead of the shell | the wait for each tool | ruled out: 1 of 36 results is empty |
+| Stored rows for files | 65 MB read against 14 s of prefill | feasible by the code, not built |
+| Tool output as an image | prefill, by tokens per image | ruled out on recall |
+| Skimmed rows | prefill 2-3 times faster | 9-14% faster for 3 mismatches in 64, off |
+| Handles in place of copies | 82.6% fewer tokens on a code edit | not tried |
+| Short prompt tails | 300 ms a pass | built for 16 tokens or fewer; the cost above is tile arithmetic |
+| Block 0 by token id | one block's projections | exact, 0.2 ms a token, on branch `block0` |
+| Columns the activation zeroed | part of 16.1 ms | ruled out: 63 zeros of 42.5 M |
+| One dispatch a token | up to 3 ms of 40 | ruled out: 0.2 ms at most |
+| Head beside the next token | up to 3.6 ms | ruled out: the bus is full |
+| A head over allowed tokens | 1.8 ms of 40 | built, `--ascii`: 1.83 ms a step, 3.82 ms an 8-row pass |
+
+## All of it together
+
+On 5 December 2026, with no other program on the GPU, `tools/turns.py`
+ran live twice on the build before this work (6f9f371) and twice on all
+of the above, in turn. The two builds write different answers after the
+first turns, so their commands and tool results differ and seconds a
+turn do not compare: 5.32 and 5.38 before, 5.64 and 5.68 after, with
+2,476 and 2,992 new prompt tokens in the code task. By token the builds
+are level:
+
+| | Before | After |
+| --- | ---: | ---: |
+| Decode, duckdb task, ms a token | 32.7, 36.8 | 35.5, 35.9 |
+| Decode, code task, ms a token | 36.2, 34.2 | 35.7, 35.8 |
+| Prefill, code task, ms a new token | 12.1, 11.3 | 10.7, 10.8 |
+| First token, 3 new tokens, s | 0.36 | 0.13 |
+| First token, 8-12 new tokens, s | 0.62 | 0.25 |
+| `tools/calls.py` write, edit, bash, tokens/s | 37.5, 32.0, 29.5 | 36.3, 33.2, 29.3 |
+
+The gains that agents reported on a shared GPU (6.35 to 5.86 s a turn
+on a replay) did not hold on a quiet one. What holds is the first token
+of a short tail and the head under `--ascii` (a replay at 5.55 s a turn
+against 5.80 without it, one run). Both builds pass `gall check` with 0
+mismatches on `ref/short` and `ref/2k`. The limit is the same in
+prefill and in passes: with several rows on one read the expert tiles
+are bound by dequantization, so more rows a pass do not cost less.
 
 ## More tokens from one read
 
