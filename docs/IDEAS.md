@@ -162,6 +162,87 @@ and a per-token trace (not committed).
   than 8 rows. Server drafts are cut to 7 until `Dr::next` keeps what is
   left of a copy.
 
+### Longer passes for certain drafts
+
+Built on 4-5 December 2026 (`src/dr.rs`, `dr.metal`, `drm.metal`; 13
+activation rows in `model.rs`; `Model::verify` in `pf.rs`). All runs
+were taken with other agents on the GPU, so the ms below are loaded
+figures. The 8-row pass took 157-184 ms in these runs, against 136 ms
+on a quiet machine.
+
+Passes of 9-13 rows. `uni` has a fourth class for slabs of 9 or more
+uses. `x_<fmt>_w` takes two tiles of inputs against each decode, at 8
+weight rows a threadgroup, because 16 rows spilled (9 rows took 415 ms).
+`--drift` hashes of 2 and 8 rows are unchanged (`b8bcd493f6943ecd`,
+`0f1092e8849fdb57`). 9 and 13 rows show logit differences and KL of the
+same order as 8 rows (13 rows: KL 9.3e-4, 6.5e-4, 3.8e-4 and 1.9e-3 by
+100 tokens). `--tv` at short context gave 8 rows 177.6 ms, 9 rows 217.5,
+10 rows 240.1, 11 rows 252.0, 12 rows 267.8 and 13 rows 282.5. At 3,642
+tokens of context, 8 rows took 192 ms and 13 rows took 319 ms. So a
+token costs the same at 13 rows as at 8. `PROF=1` at 1,500 tokens,
+8 rows against 13 rows: kernels 155 against 224 ms. The 69 ms more are
+the dense matrices (+10), the 9+-use expert tiles (+14, at 13 rows many
+experts have 9 or more uses), `score` and `gather` (+9) and the small
+operations (+4). Dense matrices as two class-3 dispatches were slower
+(9 rows 225 ms). The cost table in `Spec` now runs to 13 rows (166-216
+ms), so the plan takes rows 9-13 only when they pay.
+
+Long drafts at prefill cost. `Dr::long` verifies an anchor and 15-127
+drafts in one prefill-shaped pass at f32 tiles. The pass gives each row's
+greedy id (head on prefill tiles, `lmax`) and keeps every row's conv
+inputs, so `ring` puts back the 16 rows before any kept position. A
+mismatch row's logits come from the same pass (`Dr::logits(m, ROWS +
+i)`). `--drift 16`, `32` and `33` give the same bits
+(`28f3f472a0f71dcf`); 33 keeps half of each pass, so the rings are put
+back from its middle. Those passes are as near to serial decode as
+8-row passes (KL 9.4e-4, 1.1e-3, 1.3e-4 and 2.2e-3 by 100 tokens).
+
+Cost of a long pass (`--tv` at short context, three builds, in the
+same runs as 8 rows at 164-178 ms): 16 rows 634-652 ms, 32 rows 831-853,
+64 rows 1,193-1,240, 128 rows 1,758-2,133. Measured against the 8-row
+pass of each run, a 128-row pass pays only when 87 or more of its rows
+hold. A 64-row pass needs 58 or more, and 16- and 32-row passes do not
+pay at all.
+
+In the server, a plan that trusted the learned acceptance bins chose 11
+long passes in the file write. They held 0, 1, 7, 21, 27, 47, 47, 63, 86,
+92 and 115 rows of 30-128. A run of hits lifts a bin, and a copy then
+breaks at a rename. So a long pass is now taken only for drafts that
+their maker marks 0.995 or more (bin 12 of `Spec::q`). The server marks
+none today, so long passes do not run. They also do not run under
+`Model::head` (`--ascii`), whose argmax the long head does not apply.
+
+What the end-to-end figures moved. With 127-token copies, the plan
+refused 0.99 copies when dspark's rate was high, and then took a serial
+step. In the write, 165 rounds were serial steps with a 0.99 copy in
+hand. Such a copy now gives way to a dspark draft. One round each of
+`tools/calls.py`, the new build against main (553cc9c), interleaved:
+
+| Request | main | new | main | new |
+| --- | ---: | ---: | ---: | ---: |
+| write, tokens/s | 38.1 | 40.3 | 34.5 | 36.1 |
+| its rows kept, of verified | 706 of 837 | 749 of 777 | 706 of 837 | 749 of 777 |
+| edit, tokens/s | 37.4 | 36.3 | 35.1 | 28.4 |
+| bash, tokens/s | 31.4 | 30.7 | 29.7 | 25.7 |
+
+`tools/turns.py --replay b1.json`, one run each: 6.35 s a turn against
+5.86. The duckdb turns took 39.9 ms a token (1,084 tokens) against 35.5
+(962 tokens), and the code turns 34.1 against 33.5. Rows kept were 631
+of 760 (db) and 744 of 878 (code) against 615 of 728 and 738 of 882.
+The outputs differ in places, as drafted output does after 100-300
+tokens, so the token counts differ. The edit's second round is the
+only large fall. With one run each on a loaded GPU, the edit and bash
+figures are not resolved.
+
+Ruled out:
+
+- `score` and `gather` for 4 rows a threadgroup, with each key read once
+  for them. That is the 9 ms above, and more at depth. The change moved
+  the hashes of 2- and 8-row passes (`ceee0a2cf387e605`,
+  `683a6952cf5ed9a6`) although its arithmetic is that of the one-row
+  kernels, and a 2-row pass took 67.4 ms against 63.8. It is not on
+  this branch.
+
 ### Drafts from hidden-state lookup
 
 Each verified token is a free label: the block 7 state and the tokens
