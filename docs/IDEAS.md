@@ -216,6 +216,22 @@ until an int8 key probe scores them.
 Rule out: `gall check` kl and mismatches on `ref/2k` with one span
 replaced by rows computed alone.
 
+Read on 5 December 2026, not built. The rows can move. `post` in
+`pf.metal` (and its step twin) stores k and v without a rotation; the
+position enters only through the query scale `tau` (log of the query's
+position), the `rel` bias for distances under 1,024 (from the query's
+`rel` and the distance, at attention time), and the slot of a row (pos
+in the full layers, pos % 2048 in the window). So a span's rows copy
+into new slots and score as rows computed there would, given the same
+values. Three things do not come along: the conv taps of the span's
+first 3 rows (they read the 3 rows before the span), the int8 copy of
+the keys (`pack` rebuilds it from the f16 rows, as after a restore),
+and the drafter's context for the span (as after `Dr::forget`). The
+loss is the span's values: computed alone, they never saw the
+conversation. A copy of 33 KB a row is about 1.3 ms for 2,000 rows
+against about 14 s of prefill. Feasible; the `gall check` above is
+still the test, and it needs a way to compute one span alone.
+
 ### Tool output as an image
 
 The model reads images. Render a log or listing as a bitmap in a small
@@ -310,6 +326,24 @@ back at full fidelity.
 
 Rule out: `gall check` on `ref/2k` with the middle 1,024 rows skimmed.
 
+Measured on 5 December 2026 (4 experts a visit only; fewer visits are
+not built). `SKIM=lo,hi,k` gives prefill rows lo to hi-1 the first k of
+their 8 experts, with the router weights normalized over those k. It is
+off by default. `gall check MODEL ref/2k -ub 512`, rows 512-1535:
+
+| Experts on the skimmed rows | Mismatches in 64 | kl mean | kl max |
+| --- | ---: | ---: | ---: |
+| 8 (off) | 0 | 1.09e-3 | 2.41e-2 |
+| 4 | 3 | 3.89e-3 | 2.87e-2 |
+| 2 | 7 | 1.77e-2 | 1.12e-1 |
+
+Prefill of the first 2,048 tokens (`gall pp`, 4 passes of 512, GPU
+shared, two runs each): 116.4 and 117.0 tokens/s, against 127.1 and
+133.2 with 4 experts on half the rows. That is 9-14% for half the rows
+at half the experts, as the expert share of a row (4.65 of 9.25 ms)
+predicts. Skimming all tool output at 4 experts would save at most
+about 25% of its prefill, and it changes greedy tokens after it.
+
 ### Handles in place of copies
 
 On a code edit 82.6% of output tokens copy text in runs of 16+. Drafts
@@ -320,6 +354,75 @@ every keyword from strings that are one token in this vocabulary.
 
 Rule out: tokens out and task success for handle edits against quoted
 edits, as for raw commands in the format notes.
+
+### Short prompt tails
+
+Measured on 5 December 2026, GPU shared with four other jobs. `gall
+tails MODEL ref/8k.b256/tokens.txt --draft DRAFTER` holds 3,000 tokens,
+then feeds n more as the server does with the drafter (`Dr::feed`, then
+the last token by `Dr::step`). It gives the median of 3 per n, so this
+is the first-token time of a tail of n tokens. Two runs of each build,
+interleaved (base, new, base, new), ms:
+
+| n | base | new | base ms a row | new ms a row |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 46.4, 44.4 | 48.0, 50.3 | 45 | 49 |
+| 2 | 94.0, 89.7 | 97.4, 103.2 | 46 | 50 |
+| 4 | 189.3, 180.4 | 154.2, 167.9 | 46 | 40 |
+| 8 | 383.7, 363.8 | 218.3, 248.3 | 47 | 29 |
+| 16 | 780.3, 742.6 | 421.1, 486.7 | 48 | 28 |
+| 32 | 832.3, 771.7 | 847.8, 967.0 | 25 | 28 |
+| 64 | 1,186, 1,089 | 1,176, 1,330 | 18 | 20 |
+| 128 | 1,706, 1,544 | 1,813, 1,741 | 13 | 14 |
+| 256 | 2,663, 2,427 | 3,537, 2,657 | 10 | 12 |
+| 512 | 4,830, 4,477 | 5,288, 4,800 | 9.7 | 9.8 |
+
+The next greedy token is the same in every cell. What changed:
+
+- A tail of 16 tokens or fewer, and the 1-16 rows a batched prefill
+  leaves, went through one-row verify passes (about 47 ms a row). They
+  now go through verify passes of up to 8 rows (`Dr::feed`): 8 tokens
+  374 -> 233 ms, 16 tokens 761 -> 454 ms. The rows of an 8-row pass
+  are not bit-identical to one-row passes (slabs of 3+ uses are tiles),
+  so a replay of `tools/turns.py` changes the answer in 9 of 21 turns.
+  An image row still goes alone.
+- The expert sort runs on the GPU (`sort` in `pf.metal`), so a pass is
+  one command buffer (four with the drafter's taps) in place of 49
+  with a CPU sort between them. The logits are bit-identical (`gall pp
+  ref/2k/tokens.txt -n 600 --cmp`: max abs 0.235, kl 1.16e-4 against
+  stepping, before and after). It saves nothing measurable: `gall pp
+  -n 33` 39.2, 41.6, 42.4 tokens/s before, 42.0, 41.9, 43.0 after;
+  `-n 257` 116.1, 114.6, 110.2 before, 114.1, 112.5, 113.4 after. So the 49 round
+  trips are not where the 300 ms of a small pass goes.
+
+Where a pass of 20 rows goes (`PROF=1 gall pp ... -n 21`, ms): experts
+in 8-column tiles 297 (11% of the tile columns hold a row: 1,451 tile
+columns a visit for 160 pairs), Q8_0 attention 43-47, small f16
+matrices 40-44 (the router, sink and control matrices: 2-8 threadgroups
+each), prep 17, the other small kernels about 50. The tiles are bound
+by dequantization, which a tile pays once for 8-32 columns.
+
+Two lossy flags, off by default, cut that:
+
+- `DT=n`: an expert with n rows or fewer goes to float dots (`dt_*` in
+  `pfm.metal`, the mat-vec units of `mv.metal`). At 20 rows the experts
+  take 199 ms with `DT=2` and 197-203 with `DT=4`, against 297; `DT=8`
+  is 231. A variant that decodes a unit once for up to 4 columns was
+  slower (register pressure) and was dropped.
+- `SD=n`: the small f16 matrices by dots up to n rows: 25.5 against
+  42.6 ms at 20 rows.
+
+With `DT=2 SD=32`: tails of 32-256 tokens 706, 1,058, 1,587, 2,635 ms
+(one run). But `gall check ... -ub 512`: `ref/short.b256` kl mean 1.36e-3
+-> 2.00e-3 (0 mismatches either way); `ref/2k.b256` 0 -> 2 mismatches,
+kl 7.20e-4 -> 1.22e-3; `ref/2k` 0 -> 2 mismatches, kl 1.09e-3 -> 1.00e-3.
+Float dots move the rows away from the half tiles of the reference,
+so these stay off.
+
+Not done: a planner that splits a tail into prefill and verify passes.
+At 17-32 rows a prefill pass and verify passes of 8 cost about the same
+here (32 tokens: 770-970 ms against 4 passes at about 230 ms), so it
+would gain little until the small pass is cheaper.
 
 ## Skipped reads, exact
 
