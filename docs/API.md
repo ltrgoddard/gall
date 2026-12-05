@@ -58,6 +58,7 @@ before. The app starts the server again after a panic.
 | `--api-key-file F` | Requires `Authorization: Bearer KEY` or `x-api-key: KEY` with the case-sensitive key in `F`, on every request except `/health`. |
 | `--idle-unload N` | Unloads after `N` idle seconds. `1` matches the app’s Instant setting; `0` disables the timer (the CLI default). |
 | `--no-draft` | Disables the drafter. |
+| `--ascii` | Limits answers to ASCII text, for requests that do not set `ascii`. See below. |
 
 ## API
 
@@ -103,6 +104,18 @@ stream.
 
 With a `reasoning_effort` of `none`, the answer starts as text, so the model
 does not think.
+
+With `"ascii": true` (or `--ascii` and no `ascii` field), the model writes
+only tokens of printable ASCII, newline and tab, and the control tokens of
+the chat template. The answer is the one that the model gives when every
+other token has a log probability of minus infinity. The output head then
+reads the rows of those 103,343 tokens only, which saves about 1.8 ms a
+token and 3.8 ms a verify pass of 8 rows. Text that needs other
+characters changes: in place of an em dash or an arrow the model writes
+ASCII, and it cannot write or edit a file that holds other characters
+exactly. The first request with the limit copies 165 MB of the head,
+which the server keeps until it unloads. `"ascii": false` turns the limit
+off for one request.
 
 The server keeps one checkpoint of the model state: at the end of the system
 messages when it fed them from the start, otherwise at the end of the last

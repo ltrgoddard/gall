@@ -578,6 +578,93 @@ head ends, which needs a guess (the drafter) and a second reader of the
 bus at the same time, and the test above says the reads only share
 87 GB/s.
 
+### A head over allowed tokens
+
+Built, off by default: `gall serve --ascii`, or `"ascii": true` in a
+request ([API](API.md)). The answer is the one the model gives when
+every token outside the set has a logit of minus infinity. The set
+(`Tok::ascii`) is 103,343 of the 200,058 tokens: the 103,283 whose bytes
+are all printable ASCII, newline or tab, and the 60 control tokens.
+
+Layout. The allowed ids lie in 24,119 runs, so a list of row ranges is
+no help, and pairs of rows would cover 127,456 rows. A kernel over a
+list of rows would need new mat-vec and slab kernels. Instead the
+allowed rows are copied once into one Metal buffer. `Gpu::put` places
+that buffer at a file offset past the end of the file, so the existing
+mat-vec and the slab kernels of `dr.rs` read it as a tensor. The copy is
+allocated, not mapped: 104,064 rows of 1,584 bytes, 164.8 MB, filled
+from the mapped file on the first request with the flag (28 ms) and kept
+until the model unloads. The `best` kernel maps the row of the greedy
+maximum to its token id (one line in `ops.metal`), and
+`Model::logits_row` puts the rows back at their ids with minus infinity
+between them.
+
+Placement. The serial mat-vec gives a row the same bits wherever it
+lies. The slab kernel of a pass of 3 or more rows (`drm.metal` XT, 16
+rows a threadgroup on 8 x 8 simdgroup matrices) does not: with the rows
+in id order, 9,362 of the 103,343 logits of an 8-row pass differed from
+the full head, by up to 5.7e-6, and rows placed by id mod 8 still
+differed. So token t goes to a row 16q + t mod 16. A class with fewer
+tokens repeats its last one, which gives 721 repeated rows. A repeat has
+the bits of its original and maps to the same id. With this placement,
+a step and passes of 2, 3 and 8 rows on `ref/short` gave every allowed
+logit the bits of the full head, and the greedy id of the gpu was the
+argmax of the masked full logits.
+
+Time of the head, `PROF` (each dispatch in its own command buffer),
+medians of 3, full and allowed rows interleaved, gpu shared with other
+agents. For passes the figure is all the Q5_K slab dispatches; of these
+only the head changes.
+
+| Rows | Full head, ms | Allowed rows, ms | Saved, ms |
+| ---: | ---: | ---: | ---: |
+| 1 (step) | 3.87 | 2.04 | 1.83 |
+| 2 | 6.29 | 3.78 | 2.51 |
+| 4 | 8.24 | 4.94 | 3.30 |
+| 8 | 9.37 | 5.55 | 3.82 |
+
+That is about 4% of a 42 ms step and 3% of an 8-row pass. In
+`tools/calls.py`, three runs off and on interleaved, with the same
+output each time, the medians were 32.7 and 33.4 tokens/s for the write,
+33.7 and 34.4 for the edit, and 28.9 and 28.9 for the shell command.
+Without drafts, the `b1.json` replay took 7.31 s a turn with the
+reference and 7.05 s with the flag (one run each, not interleaved).
+
+Exactness. The reference is this build with the full head and every
+other logit set to minus infinity before sampling, with the drafter's
+shortlist masked the same way (a temporary patch). Over
+`tools/turns.py --replay` of the `b1.json` transcripts, 21 of 21
+answers (2,167 tokens) were equal; with `--no-draft`, 21 of 21 (2,180
+tokens), which covers the greedy id that runs ahead; over
+`tools/calls.py`, 3 of 3. The drafter's mask (`Dr::mask`) sets the bias
+of each shortlist slot outside the set to minus infinity, so drafts hold
+only tokens that the target can take; its head still scores all 32,768
+slots. With the drafter unmasked, the reference and the flag differed
+in 6 of 21 answers, because drafted output depends on which rows a pass
+verifies ([drafter notes](DRAFT.md#exactness)). The share of draft rows
+kept hardly moved (82.8% unmasked, 82.7% masked). With the flag off,
+`gall check ref/short -n 64` gives the figures of main (0 greedy
+mismatches, KL mean 1.05e-4, max 1.92e-3), `gall dr --drift 1,2,8 -o
+400` on `ref/short.400` gives the hashes of main (ff13d73dfa921dd5,
+b8bcd493f6943ecd, 0f1092e8849fdb57), and the replay gives 21 of 21
+answers equal to main.
+
+Cost to the output. In the recorded `b1.json` answers, 10 of 1,757
+text tokens are outside the set, in 4 of 21 answers: six " —" in one list,
+" ≤", two " —" and " →". With the flag, the list used "(cold):", the
+others "<=" and "to", and one answer changed its wording. A file with
+other characters cannot be written or edited exactly, so for hax the
+flag is lossy, as the [format notes](FORMAT.md) say.
+
+Ruled out: tighter sets. In a tool call's JSON the grammar allows few
+tokens only at the wrapper and the keys, about 10 tokens a call, and
+`ahead()` already drafts those for a pass. A pass has one head for all
+its rows, and a set for each step needs the grammar run over all
+200,058 tokens on the CPU and a new copy of rows. A `response_format`
+string allows every token; only a schema of `enum` or `const` values
+would give a small set. In the format notes, none of 201 constrained
+JSON positions allowed only one token.
+
 ## Weighed and dropped
 
 - The model as its own drafter, by halting after one core pass: a
