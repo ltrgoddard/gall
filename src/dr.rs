@@ -644,16 +644,25 @@ impl Dr {
         let on = st.block.map_or(st.on(), |b| b > 0);
         let nd = st.block.unwrap_or(if on || st.n >= st.due[0] { st.nb() } else { 0 });
         // a longer draft from elsewhere (a copy, serve.rs) costs nothing
-        // and what is left of one that held is still a copy
-        let cp = st.cp.len() > d.len() || st.dc && !d.is_empty();
-        if st.cp.len() > d.len() {
+        // and what is left of one that passes verified and held is still
+        // a copy; else a new copy goes before what is left
+        let new = !st.cp.is_empty() && (st.cp.len() > d.len() || !st.dc);
+        let cp = new || st.dc && !d.is_empty();
+        if new {
             d = std::mem::take(&mut st.cp);
         } else if d.is_empty() && nd > 0 {
             d = self.draft(m, tok, nd);
             st.fresh(&d, on);
         }
         let room = self.n_ctx - 1 - m.pos;
-        let (j, e) = st.plan(&d, st.s);
+        let (mut j, mut e) = st.plan(&d, st.s);
+        // a copy that does not pay at the rate in hand gives way to a draft
+        let cp = cp && !(j == 0 && nd > 0 && {
+            d = self.draft(m, tok, nd);
+            st.fresh(&d, on);
+            (j, e) = st.plan(&d, st.s);
+            true
+        });
         let j = (j * (on || cp) as usize).min(room);
         // a copy that pays more in one long pass: rows to the first that
         // is not the greedy id keep their context now
@@ -680,7 +689,7 @@ impl Dr {
             self.pass(m, &toks);
             (m.pos, m.top) = (m.pos + 1, m.top.max(m.pos + 1 + j));
         }
-        (st.d, st.j, st.r, st.pos, st.dc) = (d, j, 1, m.pos, cp);
+        (st.d, st.j, st.r, st.pos, st.dc) = (d, j, 1, m.pos, cp && j > 0);
         (st.n, st.rows[0]) = (st.n + 1, st.rows[0] + j);
         0
     }
